@@ -2,10 +2,13 @@ import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react'
 import { io, type Socket } from 'socket.io-client';
 import {
   Lock,
+  Unlock,
+  KeyRound,
   Search,
   Send,
   Video,
   Phone,
+  PhoneCall,
   Users,
   Hash,
   Sparkles,
@@ -71,6 +74,11 @@ import type {
   DecryptedMessage
 } from '../types';
 
+type RichContact = ContactUser & {
+  bio?: string;
+  avatarData?: string | null;
+};
+
 interface MessengerPageProps {
   session: {
     token: string;
@@ -80,7 +88,7 @@ interface MessengerPageProps {
   onLogout: () => void;
 }
 
-type SidebarTab = 'chats' | 'groups' | 'rooms' | 'statuses' | 'ai' | 'profile';
+type SidebarTab = 'chats' | 'groups' | 'rooms' | 'calls' | 'statuses' | 'ai' | 'profile';
 type ChatFilter = 'all' | 'unread' | 'online';
 type GroupInfoTab = 'members' | 'media' | 'settings';
 type ThemeMode = 'light' | 'dark' | 'system';
@@ -103,6 +111,14 @@ interface LiveRoomSummary {
   id: string;
   name: string;
   topic: string;
+  isPrivate: boolean;
+  locked: boolean;
+  createdBy: string;
+  isAdmin: boolean;
+  hasAccess: boolean;
+  memberCount: number;
+  members: string[];
+  messageCount?: number;
   callCount: number;
   callType: 'audio' | 'video' | null;
 }
@@ -120,6 +136,15 @@ interface ActiveConferenceState {
   confId: string;
   title: string;
   callType: 'audio' | 'video';
+}
+
+interface LiveConferenceSummary {
+  confId: string;
+  title: string;
+  callType: 'audio' | 'video';
+  count: number;
+  max: number;
+  participants: string[];
 }
 
 interface LocalProfile {
@@ -156,6 +181,11 @@ const BREVO_DARK_CANVAS: React.CSSProperties = {
   backgroundSize: '24px 24px'
 };
 
+function generateConferenceCode(): string {
+  const digits = Math.floor(1000 + Math.random() * 9000);
+  return `XJG-${digits}`;
+}
+
 function showBrowserNotification(title: string, body: string, requireInteraction = false) {
   if (typeof window === 'undefined' || !('Notification' in window)) return;
   if (Notification.permission !== 'granted') return;
@@ -180,6 +210,11 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
   const seqCountersRef = useRef<Record<string, number>>({});
   const groupAesCacheRef = useRef<Record<number, CryptoKey>>({});
+
+  // Typing debounce timers (fixes stuck "typing...")
+  const typingIdleTimerRef = useRef<number | null>(null);
+  const typingTargetRef = useRef<string | null>(null);
+  const peerTypingTimerRef = useRef<number | null>(null);
 
   // Synced Theme State
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
@@ -212,14 +247,14 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     setThemeMode((prev) => (prev === 'light' ? 'dark' : prev === 'dark' ? 'system' : 'light'));
   };
 
-  // Request Chrome / Browser Notification permission once
+  // Request Browser Notification permission once
   useEffect(() => {
     if ('Notification' in window && Notification.permission === 'default') {
       Notification.requestPermission().catch(() => {});
     }
   }, []);
 
-  // Local Profile State
+  // Synced Profile State (backed by PostgreSQL + localStorage cache)
   const profileStorageKey = `cw_profile_${user.username}`;
   const [profile, setProfile] = useState<LocalProfile>(() => {
     try {
@@ -230,7 +265,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     }
     return {
       displayName: user.displayName || user.username,
-      about: 'End-to-end encrypted on Xongjog',
+      about: 'Available on Xongjog E2EE',
       avatarDataUrl: null
     };
   });
@@ -242,16 +277,16 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
   // Navigation & Directory State
   const [tab, setTab] = useState<SidebarTab>('chats');
   const [chatFilter, setChatFilter] = useState<ChatFilter>('all');
-  const [contacts, setContacts] = useState<ContactUser[]>([]);
+  const [contacts, setContacts] = useState<RichContact[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
-  const [searchResults, setSearchResults] = useState<ContactUser[]>([]);
+  const [searchResults, setSearchResults] = useState<RichContact[]>([]);
   const [groups, setGroups] = useState<GroupInfo[]>([]);
   const [groupSearchQuery, setGroupSearchQuery] = useState('');
   const [discoverGroups, setDiscoverGroups] = useState<SearchGroupResult[]>([]);
   const [statuses, setStatuses] = useState<StatusItem[]>([]);
 
   // Active Conversation State
-  const [selectedContact, setSelectedContact] = useState<ContactUser | null>(null);
+  const [selectedContact, setSelectedContact] = useState<RichContact | null>(null);
   const [selectedGroup, setSelectedGroup] = useState<GroupInfo | null>(null);
   const [showContactInfo, setShowContactInfo] = useState(false);
   const [showGroupInfo, setShowGroupInfo] = useState(false);
@@ -264,13 +299,29 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
   const [typingPeer, setTypingPeer] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
 
-  // Discord-Style Live Rooms & 6-Person Conference State
+  // Public & Private Passkey-Protected Live Rooms + Admin State
   const [liveRooms, setLiveRooms] = useState<LiveRoomSummary[]>([]);
+  const [roomSearchQuery, setRoomSearchQuery] = useState('');
+  const [roomSearchResults, setRoomSearchResults] = useState<LiveRoomSummary[]>([]);
+  const [showCreateRoom, setShowCreateRoom] = useState(false);
+  const [newRoomName, setNewRoomName] = useState('');
+  const [newRoomTopic, setNewRoomTopic] = useState('');
+  const [newRoomPrivate, setNewRoomPrivate] = useState(false);
+  const [newRoomPasskey, setNewRoomPasskey] = useState('');
   const [selectedRoomId, setSelectedRoomId] = useState<string | null>(null);
+  const [activeRoomMeta, setActiveRoomMeta] = useState<LiveRoomSummary | null>(null);
+  const [showRoomAdmin, setShowRoomAdmin] = useState(false);
+  const [roomPasskeyPrompt, setRoomPasskeyPrompt] = useState<LiveRoomSummary | null>(null);
+  const [roomPasskeyInput, setRoomPasskeyInput] = useState('');
+  const [roomPasskeyError, setRoomPasskeyError] = useState('');
+  const [adminNewPasskey, setAdminNewPasskey] = useState('');
   const [roomMessages, setRoomMessages] = useState<LiveRoomMessage[]>([]);
   const [roomDraft, setRoomDraft] = useState('');
-  const [newRoomName, setNewRoomName] = useState('');
+
+  // Calls Hub & 6-Person Conference State
   const [activeConference, setActiveConference] = useState<ActiveConferenceState | null>(null);
+  const [liveConferences, setLiveConferences] = useState<LiveConferenceSummary[]>([]);
+  const [joinConfCode, setJoinConfCode] = useState('');
 
   // Group Info Edit State
   const [editingGroupMeta, setEditingGroupMeta] = useState(false);
@@ -322,18 +373,41 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
   const [newGroupAdminOnly, setNewGroupAdminOnly] = useState(false);
   const [newGroupSearchable, setNewGroupSearchable] = useState(true);
   const [createMemberQuery, setCreateMemberQuery] = useState('');
-  const [createMemberResults, setCreateMemberResults] = useState<ContactUser[]>([]);
-  const [pickedMembers, setPickedMembers] = useState<ContactUser[]>([]);
+  const [createMemberResults, setCreateMemberResults] = useState<RichContact[]>([]);
+  const [pickedMembers, setPickedMembers] = useState<RichContact[]>([]);
 
   // Group Info Drawer: Add Member Later State
   const [addMemberQuery, setAddMemberQuery] = useState('');
-  const [addMemberResults, setAddMemberResults] = useState<ContactUser[]>([]);
+  const [addMemberResults, setAddMemberResults] = useState<RichContact[]>([]);
   const [groupActionBusy, setGroupActionBusy] = useState(false);
 
   // Active 1-on-1 Call + Floating PiP State
   const [activeCall, setActiveCall] = useState<ActiveCallState | null>(null);
   const [callMinimized, setCallMinimized] = useState(false);
   const [outgoingP2P, setOutgoingP2P] = useState<{ file: File; to: string } | null>(null);
+
+  const authHeaders = useCallback(
+    () => ({
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`
+    }),
+    [token]
+  );
+
+  // Stop outgoing typing indicator cleanly
+  const stopTypingNow = useCallback(() => {
+    if (typingIdleTimerRef.current) {
+      window.clearTimeout(typingIdleTimerRef.current);
+      typingIdleTimerRef.current = null;
+    }
+    if (typingTargetRef.current) {
+      socketRef.current?.emit('typing', {
+        to: typingTargetRef.current,
+        isTyping: false
+      });
+      typingTargetRef.current = null;
+    }
+  }, []);
 
   // --- MOBILE HARDWARE BACK BUTTON (popstate) & ACTIVE-CALL TAB GUARD ---
   const navStateRef = useRef({
@@ -343,7 +417,9 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     showGroupModal: false,
     showGroupInfo: false,
     showContactInfo: false,
-    selectedContact: null as ContactUser | null,
+    showRoomAdmin: false,
+    roomPasskeyPrompt: null as LiveRoomSummary | null,
+    selectedContact: null as RichContact | null,
     selectedGroup: null as GroupInfo | null,
     selectedRoomId: null as string | null,
     tab: 'chats' as SidebarTab
@@ -357,6 +433,8 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       showGroupModal,
       showGroupInfo,
       showContactInfo,
+      showRoomAdmin,
+      roomPasskeyPrompt,
       selectedContact,
       selectedGroup,
       selectedRoomId,
@@ -369,40 +447,44 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     showGroupModal,
     showGroupInfo,
     showContactInfo,
+    showRoomAdmin,
+    roomPasskeyPrompt,
     selectedContact,
     selectedGroup,
     selectedRoomId,
     tab
   ]);
 
-  // Seed history guard once so pressing Android Back never exits the web app abruptly
   useEffect(() => {
     window.history.pushState({ xongjogGuard: true }, '');
 
     const onPopState = () => {
       const s = navStateRef.current;
 
-      // 1. If a 1-on-1 call is full-screen, minimize it into Floating Popup instead of cutting the call
       if (s.activeCall && !s.callMinimized) {
         setCallMinimized(true);
         window.history.pushState({ xongjogGuard: true }, '');
         return;
       }
 
-      // 2. Close open modals / drawers first
+      if (s.roomPasskeyPrompt) {
+        setRoomPasskeyPrompt(null);
+        window.history.pushState({ xongjogGuard: true }, '');
+        return;
+      }
       if (s.showGroupModal) {
         setShowGroupModal(false);
         window.history.pushState({ xongjogGuard: true }, '');
         return;
       }
-      if (s.showGroupInfo || s.showContactInfo) {
+      if (s.showGroupInfo || s.showContactInfo || s.showRoomAdmin) {
         setShowGroupInfo(false);
         setShowContactInfo(false);
+        setShowRoomAdmin(false);
         window.history.pushState({ xongjogGuard: true }, '');
         return;
       }
 
-      // 3. Return from active chat / group / room / AI / profile to the sidebar list
       if (
         s.selectedContact ||
         s.selectedGroup ||
@@ -410,30 +492,29 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
         s.tab === 'ai' ||
         s.tab === 'profile'
       ) {
+        stopTypingNow();
         setSelectedContact(null);
         setSelectedGroup(null);
         setSelectedRoomId(null);
+        setActiveRoomMeta(null);
         if (s.tab === 'ai' || s.tab === 'profile') setTab('chats');
         window.history.pushState({ xongjogGuard: true }, '');
         return;
       }
 
-      // 4. Keep user on page if a call or conference is still active
       if (s.activeCall || s.activeConference) {
         setInfoToast('Call is still active. Tap End to hang up.');
         window.history.pushState({ xongjogGuard: true }, '');
         return;
       }
 
-      // Otherwise stay safely on the main chat list
       window.history.pushState({ xongjogGuard: true }, '');
     };
 
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, []);
+  }, [stopTypingNow]);
 
-  // Warn before accidental browser tab close/refresh during an active call
   useEffect(() => {
     if (!activeCall && !activeConference) return;
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
@@ -458,8 +539,9 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     };
   }, [contextMenu]);
 
+  // Persist profile locally AND sync to PostgreSQL + broadcast to peers in real time
   const updateProfile = useCallback(
-    (patch: Partial<LocalProfile>) => {
+    async (patch: Partial<LocalProfile>) => {
       setProfile((prev) => {
         const next = { ...prev, ...patch };
         try {
@@ -469,8 +551,27 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
         }
         return next;
       });
+
+      try {
+        const body: Record<string, unknown> = {};
+        if (patch.displayName !== undefined) body.displayName = patch.displayName;
+        if (patch.about !== undefined) body.bio = patch.about;
+        if (patch.avatarDataUrl !== undefined) body.avatarData = patch.avatarDataUrl;
+
+        const res = await fetch('/api/social/profile', {
+          method: 'PATCH',
+          headers: authHeaders(),
+          body: JSON.stringify(body)
+        });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          setBannerError(data.error || 'Could not sync profile to server.');
+        }
+      } catch {
+        setBannerError('Network error syncing profile.');
+      }
     },
-    [profileStorageKey]
+    [authHeaders, profileStorageKey]
   );
 
   const handleAvatarUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -532,14 +633,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
   const groupMediaItems = useMemo(
     () => messages.filter((m) => m.kind === 'file' && Boolean(m.fileDataUrl)),
     [messages]
-  );
-
-  const authHeaders = useCallback(
-    () => ({
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`
-    }),
-    [token]
   );
 
   const getGroupAesKey = useCallback(
@@ -635,18 +728,25 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     [keys, user.username]
   );
 
-  // 1. Fetch Initial Social Data
+  // 1. Fetch Initial Social Data + Synced Own Profile
   const loadDirectory = useCallback(async () => {
     const headers = { Authorization: `Bearer ${token}` };
-    const [cRes, gRes, stRes] = await Promise.allSettled([
+    const [cRes, gRes, stRes, pRes] = await Promise.allSettled([
       fetch('/api/social/contacts', { headers }),
       fetch('/api/social/groups', { headers }),
-      fetch('/api/social/statuses', { headers })
+      fetch('/api/social/statuses', { headers }),
+      fetch('/api/social/profile', { headers })
     ]);
 
     if (cRes.status === 'fulfilled' && cRes.value.ok) {
       const data = await cRes.value.json();
-      setContacts(Array.isArray(data) ? data : data.contacts ?? []);
+      const list: RichContact[] = Array.isArray(data) ? data : data.contacts ?? [];
+      setContacts(list);
+      setSelectedContact((prev) => {
+        if (!prev) return null;
+        const fresh = list.find((c) => c.username === prev.username);
+        return fresh ? { ...prev, ...fresh } : prev;
+      });
     }
     if (gRes.status === 'fulfilled' && gRes.value.ok) {
       const data = await gRes.value.json();
@@ -661,13 +761,43 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       const data = await stRes.value.json();
       setStatuses(Array.isArray(data) ? data : data.statuses ?? []);
     }
+    if (pRes.status === 'fulfilled' && pRes.value.ok) {
+      const data = await pRes.value.json();
+      if (data?.profile) {
+        const synced: LocalProfile = {
+          displayName: data.profile.displayName || user.username,
+          about: data.profile.bio || 'Available on Xongjog E2EE',
+          avatarDataUrl: data.profile.avatarData || null
+        };
+        setProfile(synced);
+        try {
+          localStorage.setItem(profileStorageKey, JSON.stringify(synced));
+        } catch {
+          // Ignore
+        }
+      }
+    }
+  }, [profileStorageKey, token, user.username]);
+
+  const loadStatusesOnly = useCallback(async () => {
+    try {
+      const res = await fetch('/api/social/statuses', {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setStatuses(Array.isArray(data) ? data : data.statuses ?? []);
+      }
+    } catch {
+      // Ignore
+    }
   }, [token]);
 
   useEffect(() => {
     loadDirectory();
   }, [loadDirectory]);
 
-  // 2. Connect Socket.IO Hub & Register Event Handlers
+  // 2. Connect Socket.IO Hub & Register Real-Time Event Handlers
   useEffect(() => {
     const socket = io({
       auth: { token },
@@ -678,6 +808,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     socket.on('connect', () => {
       socket.emit('user:register', user.username);
       socket.emit('room:list');
+      socket.emit('conf:list');
     });
 
     socket.on('groups_updated', () => {
@@ -687,6 +818,70 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     socket.on('contacts_updated', () => {
       loadDirectory();
     });
+
+    // Real-time Stories / Status sync
+    socket.on('statuses_updated', () => {
+      loadStatusesOnly();
+    });
+    socket.on('status_added', () => {
+      loadStatusesOnly();
+    });
+
+    // Real-time Profile / Bio / Avatar sync
+    socket.on(
+      'profile_updated',
+      (payload: {
+        username: string;
+        displayName?: string;
+        bio?: string;
+        avatarData?: string | null;
+      }) => {
+        if (!payload?.username) return;
+        const uname = payload.username.toLowerCase();
+
+        if (uname === user.username.toLowerCase()) {
+          setProfile((prev) => {
+            const next: LocalProfile = {
+              displayName: payload.displayName ?? prev.displayName,
+              about: payload.bio ?? prev.about,
+              avatarDataUrl:
+                payload.avatarData !== undefined ? payload.avatarData : prev.avatarDataUrl
+            };
+            try {
+              localStorage.setItem(profileStorageKey, JSON.stringify(next));
+            } catch {
+              // Ignore
+            }
+            return next;
+          });
+        }
+
+        setContacts((prev) =>
+          prev.map((c) =>
+            c.username === uname
+              ? {
+                  ...c,
+                  displayName: payload.displayName ?? c.displayName,
+                  bio: payload.bio ?? c.bio,
+                  avatarData:
+                    payload.avatarData !== undefined ? payload.avatarData : c.avatarData
+                }
+              : c
+          )
+        );
+        setSelectedContact((prev) =>
+          prev && prev.username === uname
+            ? {
+                ...prev,
+                displayName: payload.displayName ?? prev.displayName,
+                bio: payload.bio ?? prev.bio,
+                avatarData:
+                  payload.avatarData !== undefined ? payload.avatarData : prev.avatarData
+              }
+            : prev
+        );
+      }
+    );
 
     socket.on('message_deleted', ({ packetId }: { packetId: string }) => {
       setMessages((prev) => prev.filter((m) => m.packetId !== packetId));
@@ -712,8 +907,20 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       }
     );
 
+    // Fixed typing indicator with 3-second receiver auto-clear safety timeout
     socket.on('peer_typing', ({ from, isTyping }: { from: string; isTyping: boolean }) => {
-      setTypingPeer(isTyping ? from : null);
+      if (peerTypingTimerRef.current) {
+        window.clearTimeout(peerTypingTimerRef.current);
+        peerTypingTimerRef.current = null;
+      }
+      if (isTyping) {
+        setTypingPeer(from);
+        peerTypingTimerRef.current = window.setTimeout(() => {
+          setTypingPeer((curr) => (curr === from ? null : curr));
+        }, 3000);
+      } else {
+        setTypingPeer((curr) => (curr === from ? null : curr));
+      }
     });
 
     socket.on('session_revoked', () => {
@@ -744,8 +951,53 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       }
     );
 
+    // Public & Private Live Rooms events
     socket.on('room:list', (list: LiveRoomSummary[]) => {
-      setLiveRooms(Array.isArray(list) ? list : []);
+      const arr = Array.isArray(list) ? list : [];
+      setLiveRooms(arr);
+      setActiveRoomMeta((prev) => {
+        if (!prev) return null;
+        return arr.find((r) => r.id === prev.id) || prev;
+      });
+    });
+
+    socket.on('room:search_results', (list: LiveRoomSummary[]) => {
+      setRoomSearchResults(Array.isArray(list) ? list : []);
+    });
+
+    socket.on('room:created', (room: LiveRoomSummary) => {
+      setShowCreateRoom(false);
+      setNewRoomName('');
+      setNewRoomTopic('');
+      setNewRoomPrivate(false);
+      setNewRoomPasskey('');
+      setInfoToast(
+        room.isPrivate
+          ? `Private room #${room.name} created! Share the name & passkey to invite others.`
+          : `Public room #${room.name} is now live for everyone.`
+      );
+      socket.emit('room:join', { roomId: room.id });
+    });
+
+    socket.on(
+      'room:joined',
+      ({ room, messages: hist }: { room: LiveRoomSummary; messages: LiveRoomMessage[] }) => {
+        setRoomPasskeyPrompt(null);
+        setRoomPasskeyInput('');
+        setRoomPasskeyError('');
+        setSelectedContact(null);
+        setSelectedGroup(null);
+        setShowContactInfo(false);
+        setShowGroupInfo(false);
+        setSelectedRoomId(room.id);
+        setActiveRoomMeta(room);
+        setRoomMessages(Array.isArray(hist) ? hist : []);
+        setTab('rooms');
+      }
+    );
+
+    socket.on('room:meta', (room: LiveRoomSummary) => {
+      setActiveRoomMeta((prev) => (prev && prev.id === room.id ? room : prev));
     });
 
     socket.on('room:history', ({ messages: hist }: { messages: LiveRoomMessage[] }) => {
@@ -756,10 +1008,55 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       setRoomMessages((prev) => [...prev, msg]);
     });
 
+    socket.on('room:passkey_error', ({ error }: { roomId: string; error: string }) => {
+      setRoomPasskeyError(error || 'Incorrect passkey.');
+    });
+
+    socket.on('room:error', ({ error }: { error: string }) => {
+      setBannerError(error || 'Room action failed.');
+    });
+
+    socket.on('room:notice', ({ message }: { message: string }) => {
+      setInfoToast(message);
+    });
+
+    socket.on('room:kicked', ({ roomId, message }: { roomId: string; message: string }) => {
+      setSelectedRoomId((curr) => (curr === roomId ? null : curr));
+      setActiveRoomMeta((curr) => (curr?.id === roomId ? null : curr));
+      setShowRoomAdmin(false);
+      setBannerError(message || 'You were removed from the room.');
+    });
+
+    socket.on('room:deleted', ({ roomId, message }: { roomId: string; message: string }) => {
+      setSelectedRoomId((curr) => (curr === roomId ? null : curr));
+      setActiveRoomMeta((curr) => (curr?.id === roomId ? null : curr));
+      setShowRoomAdmin(false);
+      setInfoToast(message || 'Room was deleted.');
+    });
+
+    socket.on('conf:active_list', (list: LiveConferenceSummary[]) => {
+      setLiveConferences(Array.isArray(list) ? list : []);
+    });
+
     return () => {
+      if (typingIdleTimerRef.current) window.clearTimeout(typingIdleTimerRef.current);
+      if (peerTypingTimerRef.current) window.clearTimeout(peerTypingTimerRef.current);
       socket.disconnect();
     };
-  }, [token, user.username, onLogout, loadDirectory]);
+  }, [token, user.username, onLogout, loadDirectory, loadStatusesOnly, profileStorageKey]);
+
+  // Room search debounce
+  useEffect(() => {
+    const q = roomSearchQuery.trim();
+    if (!q) {
+      setRoomSearchResults([]);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      socketRef.current?.emit('room:search', { query: q });
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [roomSearchQuery]);
 
   // Screenshot shortcut detector
   useEffect(() => {
@@ -896,6 +1193,9 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       const isGroup = wire.chat_type === 'group';
 
       if (isDirect && wire.sender && wire.sender !== user.username) {
+        // Clear typing indicator immediately when peer's message arrives
+        setTypingPeer((curr) => (curr === wire.sender ? null : curr));
+
         const isViewingSender = selectedContact?.username === wire.sender;
 
         if (document.hidden) {
@@ -914,7 +1214,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
               online: true,
               rsaEncPub: '',
               rsaSignPub: ''
-            } as ContactUser,
+            } as RichContact,
             ...prev
           ];
         });
@@ -924,7 +1224,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
         })
           .then((r) => (r.ok ? r.json() : null))
           .then((data) => {
-            const list: ContactUser[] = Array.isArray(data) ? data : data?.users ?? [];
+            const list: RichContact[] = Array.isArray(data) ? data : data?.users ?? [];
             const match = list.find((u) => u.username === wire.sender);
             if (match) {
               setContacts((prev) =>
@@ -1053,7 +1353,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     return () => {
       cancelled = true;
     };
-  }, [decryptWireMessage, selectedContact, token, user.rsaSignPub, user.username]);
+  }, [decryptWireMessage, selectedContact?.username, token, user.rsaSignPub, user.username]);
 
   // 5. Load Group Chat History
   useEffect(() => {
@@ -1112,7 +1412,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
         });
         if (res.ok) {
           const data = await res.json();
-          const list: ContactUser[] = Array.isArray(data) ? data : data.users ?? [];
+          const list: RichContact[] = Array.isArray(data) ? data : data.users ?? [];
           setSearchResults(list.filter((u) => u.username !== user.username));
         }
       } catch {
@@ -1161,7 +1461,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
         });
         if (res.ok) {
           const data = await res.json();
-          const list: ContactUser[] = Array.isArray(data) ? data : data.users ?? [];
+          const list: RichContact[] = Array.isArray(data) ? data : data.users ?? [];
           setCreateMemberResults(
             list.filter(
               (u) =>
@@ -1192,7 +1492,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
         });
         if (res.ok) {
           const data = await res.json();
-          const list: ContactUser[] = Array.isArray(data) ? data : data.users ?? [];
+          const list: RichContact[] = Array.isArray(data) ? data : data.users ?? [];
           const existingSet = new Set(selectedGroup.members || []);
           setAddMemberResults(
             list.filter((u) => u.username !== user.username && !existingSet.has(u.username))
@@ -1205,7 +1505,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     return () => window.clearTimeout(timer);
   }, [addMemberQuery, selectedGroup, showGroupInfo, token, user.username]);
 
-  // 7. Send Encrypted Direct / Group Message
+  // 7. Send Encrypted Direct / Group Message (clears typing immediately)
   async function sendEncryptedContent(
     plaintext: string,
     msgKind: 'text' | 'file' = 'text',
@@ -1221,6 +1521,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       return;
     }
 
+    stopTypingNow();
     setSending(true);
     setBannerError('');
 
@@ -1425,7 +1726,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
   }
 
   // 8C. Add Member Later
-  async function handleAddMemberToGroup(candidate: ContactUser) {
+  async function handleAddMemberToGroup(candidate: RichContact) {
     if (!selectedGroup) return;
     setGroupActionBusy(true);
     setBannerError('');
@@ -1671,7 +1972,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     }
   }
 
-  const startCallWithPeer = (contact: ContactUser, callType: 'audio' | 'video') => {
+  const startCallWithPeer = (contact: RichContact, callType: 'audio' | 'video') => {
     setCallMinimized(false);
     setActiveCall({
       peer: {
@@ -1684,8 +1985,33 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     });
   };
 
-  const openDirectChat = (contact: ContactUser) => {
+  const startInstantConference = (callType: 'audio' | 'video') => {
+    const code = generateConferenceCode();
+    navigator.clipboard?.writeText(code).catch(() => {});
+    setInfoToast(`Conference code ${code} copied! Share it so up to 6 people can join.`);
+    setActiveConference({
+      confId: `meet:${code.toLowerCase()}`,
+      title: `Conference ${code}`,
+      callType
+    });
+  };
+
+  const joinConferenceByCode = (callType: 'audio' | 'video') => {
+    const clean = joinConfCode.trim().toUpperCase();
+    if (!clean) return;
+    setActiveConference({
+      confId: `meet:${clean.toLowerCase()}`,
+      title: `Conference ${clean}`,
+      callType
+    });
+    setJoinConfCode('');
+  };
+
+  const openDirectChat = (contact: RichContact) => {
+    stopTypingNow();
     setSelectedRoomId(null);
+    setActiveRoomMeta(null);
+    setShowRoomAdmin(false);
     setSelectedGroup(null);
     setShowGroupInfo(false);
     setSelectedContact(contact);
@@ -1707,7 +2033,10 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
   };
 
   const openGroupChat = (group: GroupInfo) => {
+    stopTypingNow();
     setSelectedRoomId(null);
+    setActiveRoomMeta(null);
+    setShowRoomAdmin(false);
     setSelectedContact(null);
     setShowContactInfo(false);
     setSelectedGroup(group);
@@ -1721,16 +2050,25 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     setTab('groups');
   };
 
-  const openLiveRoom = (roomId: string) => {
-    setSelectedContact(null);
-    setSelectedGroup(null);
-    setShowContactInfo(false);
-    setShowGroupInfo(false);
-    setContextMenu(null);
-    exitSelectionMode();
-    setSelectedRoomId(roomId);
-    setTab('rooms');
-    socketRef.current?.emit('room:join', { roomId });
+  const handleSelectRoom = (room: LiveRoomSummary) => {
+    stopTypingNow();
+    if (room.isPrivate && !room.hasAccess && !room.isAdmin) {
+      setRoomPasskeyError('');
+      setRoomPasskeyInput('');
+      setRoomPasskeyPrompt(room);
+      return;
+    }
+    socketRef.current?.emit('room:join', { roomId: room.id });
+  };
+
+  const handleSubmitRoomPasskey = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!roomPasskeyPrompt || !roomPasskeyInput.trim()) return;
+    setRoomPasskeyError('');
+    socketRef.current?.emit('room:join', {
+      roomId: roomPasskeyPrompt.id,
+      passkey: roomPasskeyInput.trim()
+    });
   };
 
   const isGroupAdminOrOwner =
@@ -1801,7 +2139,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       <aside
         className={`${
           mobileShowingMain ? 'hidden md:flex' : 'flex'
-        } w-full md:w-[340px] lg:w-[360px] md:rounded-2xl border-b md:border flex-col overflow-hidden shrink-0 shadow-[0_2px_16px_rgba(27,27,27,0.04)] ${cardSurface}`}
+        } w-full md:w-[350px] lg:w-[375px] md:rounded-2xl border-b md:border flex-col overflow-hidden shrink-0 shadow-[0_2px_16px_rgba(27,27,27,0.04)] ${cardSurface}`}
       >
         <div
           className={`h-16 px-4 border-b flex items-center justify-between gap-2 shrink-0 ${borderClass}`}
@@ -1875,10 +2213,10 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
           </div>
         </div>
 
-        {/* 5-Tab Switcher */}
+        {/* 6-Tab Switcher (Chats | Groups | Rooms | Calls | Status | AI) */}
         {tab !== 'profile' && (
-          <div className="px-3 pt-3 pb-2 shrink-0">
-            <div className={`grid grid-cols-5 gap-1 p-1 rounded-xl border ${subSurface}`}>
+          <div className="px-2.5 pt-3 pb-2 shrink-0">
+            <div className={`grid grid-cols-6 gap-1 p-1 rounded-xl border ${subSurface}`}>
               {(
                 [
                   { id: 'chats', label: 'Chats', icon: MessageSquare, badge: totalUnread },
@@ -1889,7 +2227,8 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                     badge: groups.reduce((acc, g) => acc + (g.pendingRequests?.length || 0), 0)
                   },
                   { id: 'rooms', label: 'Rooms', icon: Hash, badge: 0 },
-                  { id: 'statuses', label: 'Status', icon: CircleDot, badge: 0 },
+                  { id: 'calls', label: 'Calls', icon: PhoneCall, badge: liveConferences.length },
+                  { id: 'statuses', label: 'Status', icon: CircleDot, badge: statuses.length },
                   { id: 'ai', label: 'AI', icon: Sparkles, badge: 0 }
                 ] as const
               ).map(({ id, label, icon: Icon, badge }) => (
@@ -1897,6 +2236,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                   key={id}
                   type="button"
                   onClick={() => setTab(id)}
+                  title={label}
                   className={`relative h-8 flex items-center justify-center gap-1 rounded-lg text-[10px] font-semibold transition cursor-pointer ${
                     tab === id
                       ? isDark
@@ -1906,9 +2246,9 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                   }`}
                 >
                   <Icon className="w-3.5 h-3.5 shrink-0" />
-                  <span className="hidden sm:inline">{label}</span>
+                  <span className="hidden lg:inline">{label}</span>
                   {badge > 0 && (
-                    <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-[#5B5CE6] text-white text-[9px] font-bold flex items-center justify-center">
+                    <span className="absolute -top-1 -right-0.5 min-w-[15px] h-3.5 px-1 rounded-full bg-[#5B5CE6] text-white text-[9px] font-bold flex items-center justify-center">
                       {badge > 99 ? '99+' : badge}
                     </span>
                   )}
@@ -2006,6 +2346,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                       updateProfile({ displayName: clean });
                       setNameDraft(clean);
                       setEditingName(false);
+                      setInfoToast('Display name synced to peers.');
                     }}
                     className="text-[#0B996E] cursor-pointer"
                   >
@@ -2048,8 +2389,11 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                   <button
                     type="button"
                     onClick={() => {
-                      updateProfile({ about: aboutDraft.trim() || 'Available' });
+                      const clean = aboutDraft.trim() || 'Available';
+                      updateProfile({ about: clean });
+                      setAboutDraft(clean);
                       setEditingAbout(false);
+                      setInfoToast('Bio synced in real time.');
                     }}
                     className="text-[#0B996E] cursor-pointer"
                   >
@@ -2142,26 +2486,36 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                           isDark ? 'hover:bg-white/5' : 'hover:bg-[#FAF9F5]'
                         }`}
                       >
-                        <div className="flex items-center gap-2.5">
+                        <div className="flex items-center gap-2.5 min-w-0">
                           <div
-                            className={`w-8 h-8 rounded-full font-bold flex items-center justify-center ${
+                            className={`w-8 h-8 rounded-full overflow-hidden font-bold flex items-center justify-center shrink-0 ${
                               isDark
                                 ? 'bg-[#1D2A26] text-emerald-300'
                                 : 'bg-[#DCFCE7] text-[#065F46]'
                             }`}
                           >
-                            {(u.displayName || u.username).charAt(0).toUpperCase()}
+                            {u.avatarData ? (
+                              <img
+                                src={u.avatarData}
+                                alt=""
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              (u.displayName || u.username).charAt(0).toUpperCase()
+                            )}
                           </div>
-                          <div>
-                            <div className={`font-semibold ${textPrimary}`}>
+                          <div className="min-w-0">
+                            <div className={`font-semibold truncate ${textPrimary}`}>
                               {u.displayName || u.username}
                             </div>
-                            <div className={`text-[11px] font-mono ${textMuted}`}>
-                              @{u.username}
+                            <div className={`text-[11px] font-mono truncate ${textMuted}`}>
+                              @{u.username} {u.bio ? `• ${u.bio}` : ''}
                             </div>
                           </div>
                         </div>
-                        <span className="text-[11px] text-[#5B5CE6] font-semibold">Start →</span>
+                        <span className="text-[11px] text-[#5B5CE6] font-semibold shrink-0">
+                          Start →
+                        </span>
                       </button>
                     ))}
                   </div>
@@ -2203,6 +2557,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
             )}
 
             <div className="flex-1 overflow-y-auto p-2 space-y-1">
+              {/* TAB 1: CHATS */}
               {tab === 'chats' &&
                 (filteredContacts.length === 0 ? (
                   <div className={`p-8 text-center text-xs ${textMuted}`}>
@@ -2234,7 +2589,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                           <span className="absolute left-0 top-2.5 bottom-2.5 w-1 rounded-r-full bg-[#0B996E]" />
                         )}
                         <div
-                          className={`relative w-10 h-10 rounded-full flex items-center justify-center font-bold text-sm shrink-0 ${
+                          className={`relative w-10 h-10 rounded-full overflow-hidden flex items-center justify-center font-bold text-sm shrink-0 ${
                             active
                               ? 'bg-[#0B996E] text-white'
                               : isDark
@@ -2242,7 +2597,15 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                               : 'bg-[#EFECE1] text-[#3B382D]'
                           }`}
                         >
-                          {(c.displayName || c.username).charAt(0).toUpperCase()}
+                          {c.avatarData ? (
+                            <img
+                              src={c.avatarData}
+                              alt=""
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            (c.displayName || c.username).charAt(0).toUpperCase()
+                          )}
                           <span
                             className={`absolute bottom-0 right-0 w-3 h-3 rounded-full border-2 ${
                               isDark ? 'border-[#151919]' : 'border-white'
@@ -2263,6 +2626,8 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                           <div className="text-[11px] truncate mt-0.5">
                             {isTyping ? (
                               <span className="text-[#0B996E] font-semibold">typing...</span>
+                            ) : c.bio ? (
+                              <span className={textMuted}>{c.bio}</span>
                             ) : (
                               <span className={`font-mono ${textMuted}`}>
                                 @{c.username} • {c.online ? 'Online' : 'Offline'}
@@ -2275,6 +2640,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                   })
                 ))}
 
+              {/* TAB 2: GROUPS */}
               {tab === 'groups' && (
                 <div className="space-y-3 p-1">
                   {filteredMyGroups.length === 0 && discoverGroups.length === 0 ? (
@@ -2388,70 +2754,378 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                 </div>
               )}
 
+              {/* TAB 3: PUBLIC & PRIVATE PASSKEY ROOMS */}
               {tab === 'rooms' && (
-                <div className="space-y-2 p-1">
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      if (!newRoomName.trim()) return;
-                      socketRef.current?.emit('room:create', { name: newRoomName.trim() });
-                      setNewRoomName('');
-                    }}
-                    className="flex gap-1.5"
-                  >
-                    <input
-                      type="text"
-                      value={newRoomName}
-                      onChange={(e) => setNewRoomName(e.target.value)}
-                      placeholder="Create #room-name..."
-                      className={`flex-1 min-w-0 h-9 px-3 rounded-xl border text-xs focus:outline-none focus:border-[#0B996E] ${subSurface} ${textPrimary}`}
+                <div className="space-y-2.5 p-1">
+                  {/* Search Public & Private Rooms */}
+                  <div className="relative">
+                    <Search
+                      className={`w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 ${textMuted}`}
                     />
-                    <button
-                      type="submit"
-                      className={`px-3 h-9 rounded-xl text-xs font-semibold cursor-pointer shrink-0 ${primaryPillBtn}`}
-                    >
-                      <Plus className="w-4 h-4" />
-                    </button>
-                  </form>
+                    <input
+                      type="search"
+                      value={roomSearchQuery}
+                      onChange={(e) => setRoomSearchQuery(e.target.value)}
+                      placeholder="Search public or private room..."
+                      className={`w-full h-9 pl-9 pr-3 rounded-xl border text-xs focus:outline-none focus:border-[#0B996E] ${subSurface} ${textPrimary}`}
+                    />
+                  </div>
 
-                  {liveRooms.map((r) => (
-                    <button
-                      key={r.id}
-                      type="button"
-                      onClick={() => openLiveRoom(r.id)}
-                      className={`w-full p-2.5 rounded-xl border text-left flex items-center justify-between gap-2 cursor-pointer transition ${
-                        selectedRoomId === r.id
-                          ? isDark
-                            ? 'bg-[#0B996E]/20 border-[#0B996E]/40'
-                            : 'bg-[#DCFCE7]/85 border-[#B9F2CC]'
-                          : subSurface
-                      }`}
+                  {/* Create Room Toggle */}
+                  <button
+                    type="button"
+                    onClick={() => setShowCreateRoom((v) => !v)}
+                    className={`w-full h-9 px-3 rounded-full text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition ${primaryPillBtn}`}
+                  >
+                    <Plus className="w-4 h-4" />
+                    {showCreateRoom ? 'Close Room Creator' : 'Create Public / Private Room'}
+                  </button>
+
+                  {showCreateRoom && (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        if (!newRoomName.trim()) return;
+                        socketRef.current?.emit('room:create', {
+                          name: newRoomName.trim(),
+                          topic: newRoomTopic.trim(),
+                          isPrivate: newRoomPrivate,
+                          passkey: newRoomPrivate ? newRoomPasskey.trim() : ''
+                        });
+                      }}
+                      className={`p-3 rounded-2xl border space-y-2.5 ${subSurface}`}
                     >
-                      <div className="min-w-0">
-                        <div
-                          className={`font-semibold text-sm truncate flex items-center gap-1 ${textPrimary}`}
+                      <input
+                        type="text"
+                        required
+                        value={newRoomName}
+                        onChange={(e) => setNewRoomName(e.target.value)}
+                        placeholder="Room name (e.g. dev-squad)"
+                        className={`w-full h-9 px-3 rounded-xl border text-xs focus:outline-none focus:border-[#0B996E] ${cardSurface} ${textPrimary}`}
+                      />
+                      <input
+                        type="text"
+                        value={newRoomTopic}
+                        onChange={(e) => setNewRoomTopic(e.target.value)}
+                        placeholder="Short topic (optional)"
+                        className={`w-full h-9 px-3 rounded-xl border text-xs focus:outline-none focus:border-[#0B996E] ${cardSurface} ${textPrimary}`}
+                      />
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setNewRoomPrivate(false)}
+                          className={`py-1.5 rounded-xl border text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer ${
+                            !newRoomPrivate
+                              ? 'bg-[#DCFCE7] border-[#0B996E] text-[#065F46]'
+                              : `${cardSurface} ${textMuted}`
+                          }`}
                         >
-                          <Hash className="w-3.5 h-3.5 text-[#0B996E]" /> {r.name}
-                        </div>
-                        <div className={`text-[11px] truncate ${textMuted}`}>{r.topic}</div>
+                          <Globe className="w-3.5 h-3.5" /> Public
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setNewRoomPrivate(true)}
+                          className={`py-1.5 rounded-xl border text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer ${
+                            newRoomPrivate
+                              ? 'bg-[#EEF2FF] border-[#5B5CE6] text-[#3730A3]'
+                              : `${cardSurface} ${textMuted}`
+                          }`}
+                        >
+                          <Lock className="w-3.5 h-3.5" /> Private (Key)
+                        </button>
                       </div>
-                      {r.callCount > 0 && (
-                        <span className="px-2 py-0.5 rounded-full bg-emerald-600 text-white text-[10px] font-bold shrink-0">
-                          {r.callCount}/6 live
-                        </span>
+                      {newRoomPrivate && (
+                        <input
+                          type="password"
+                          required
+                          minLength={3}
+                          value={newRoomPasskey}
+                          onChange={(e) => setNewRoomPasskey(e.target.value)}
+                          placeholder="Set Room Passkey (min 3 chars)"
+                          className={`w-full h-9 px-3 rounded-xl border text-xs focus:outline-none focus:border-[#5B5CE6] ${cardSurface} ${textPrimary}`}
+                        />
                       )}
-                    </button>
-                  ))}
+                      <button
+                        type="submit"
+                        className={`w-full h-9 rounded-full text-xs font-semibold cursor-pointer ${primaryPillBtn}`}
+                      >
+                        Create Room
+                      </button>
+                    </form>
+                  )}
+
+                  {/* Search Results (includes hidden Private rooms to unlock with passkey) */}
+                  {roomSearchQuery.trim() && (
+                    <div className="space-y-1.5">
+                      <div className="px-2 text-[10px] uppercase tracking-wider font-semibold text-[#5B5CE6]">
+                        Search Results ({roomSearchResults.length})
+                      </div>
+                      {roomSearchResults.length === 0 ? (
+                        <p className={`px-2 py-3 text-xs ${textMuted}`}>
+                          No rooms match &ldquo;{roomSearchQuery}&rdquo;.
+                        </p>
+                      ) : (
+                        roomSearchResults.map((r) => (
+                          <button
+                            key={r.id}
+                            type="button"
+                            onClick={() => handleSelectRoom(r)}
+                            className={`w-full p-2.5 rounded-xl border text-left flex items-center justify-between gap-2 cursor-pointer transition ${subSurface} hover:border-[#0B996E]`}
+                          >
+                            <div className="min-w-0">
+                              <div
+                                className={`font-semibold text-xs truncate flex items-center gap-1.5 ${textPrimary}`}
+                              >
+                                {r.isPrivate ? (
+                                  <Lock className="w-3.5 h-3.5 text-[#5B5CE6] shrink-0" />
+                                ) : (
+                                  <Hash className="w-3.5 h-3.5 text-[#0B996E] shrink-0" />
+                                )}
+                                <span className="truncate">{r.name}</span>
+                              </div>
+                              <div className={`text-[10px] truncate ${textMuted}`}>{r.topic}</div>
+                            </div>
+                            <span className="px-2.5 py-1 rounded-full bg-[#EEF2FF] text-[#3730A3] text-[10px] font-semibold shrink-0">
+                              {r.isPrivate && !r.hasAccess ? 'Unlock' : 'Join'}
+                            </span>
+                          </button>
+                        ))
+                      )}
+                    </div>
+                  )}
+
+                  {/* Direct Public Rooms + Your Unlocked Private Rooms */}
+                  <div className="space-y-1.5">
+                    <div
+                      className={`px-2 text-[10px] uppercase tracking-wider font-semibold ${textMuted}`}
+                    >
+                      Live Rooms ({liveRooms.length})
+                    </div>
+                    {liveRooms.map((r) => (
+                      <button
+                        key={r.id}
+                        type="button"
+                        onClick={() => handleSelectRoom(r)}
+                        className={`w-full p-2.5 rounded-xl border text-left flex items-center justify-between gap-2 cursor-pointer transition ${
+                          selectedRoomId === r.id
+                            ? isDark
+                              ? 'bg-[#0B996E]/20 border-[#0B996E]/40'
+                              : 'bg-[#DCFCE7]/85 border-[#B9F2CC]'
+                            : subSurface
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div
+                            className={`font-semibold text-sm truncate flex items-center gap-1.5 ${textPrimary}`}
+                          >
+                            {r.isPrivate ? (
+                              <Lock className="w-3.5 h-3.5 text-[#5B5CE6] shrink-0" />
+                            ) : (
+                              <Hash className="w-3.5 h-3.5 text-[#0B996E] shrink-0" />
+                            )}
+                            <span className="truncate">{r.name}</span>
+                            {r.locked && (
+                              <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-600 font-bold">
+                                Locked
+                              </span>
+                            )}
+                          </div>
+                          <div className={`text-[11px] truncate ${textMuted}`}>{r.topic}</div>
+                        </div>
+                        <div className="flex flex-col items-end gap-1 shrink-0">
+                          {r.callCount > 0 && (
+                            <span className="px-2 py-0.5 rounded-full bg-emerald-600 text-white text-[10px] font-bold">
+                              {r.callCount}/6 live
+                            </span>
+                          )}
+                          {r.isAdmin && (
+                            <span className="text-[9px] font-semibold text-[#0B996E]">Admin</span>
+                          )}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
                 </div>
               )}
 
+              {/* TAB 4: DEDICATED CALLS HUB (1-on-1 + 6-Person Conferences) */}
+              {tab === 'calls' && (
+                <div className="space-y-3 p-1">
+                  {/* Instant 6-Person Conference Card */}
+                  <div className={`p-3.5 rounded-2xl border space-y-2.5 ${subSurface}`}>
+                    <div className="flex items-center justify-between">
+                      <span className={`text-xs font-bold flex items-center gap-1.5 ${textPrimary}`}>
+                        <Users className="w-4 h-4 text-[#0B996E]" /> Instant Conference (Up to 6)
+                      </span>
+                      <span className="text-[10px] font-mono text-[#0B996E] font-semibold">
+                        WebRTC
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => startInstantConference('audio')}
+                        className={`h-9 rounded-full border text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer ${iconBtn}`}
+                      >
+                        <Phone className="w-3.5 h-3.5 text-[#0B996E]" /> Start Voice
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => startInstantConference('video')}
+                        className={`h-9 rounded-full text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer ${primaryPillBtn}`}
+                      >
+                        <Video className="w-3.5 h-3.5" /> Start Video
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-1.5 pt-1">
+                      <input
+                        type="text"
+                        value={joinConfCode}
+                        onChange={(e) => setJoinConfCode(e.target.value.toUpperCase())}
+                        placeholder="Enter code (e.g. XJG-4821)"
+                        className={`flex-1 min-w-0 h-8 px-3 rounded-xl border text-xs font-mono focus:outline-none focus:border-[#0B996E] ${cardSurface} ${textPrimary}`}
+                      />
+                      <button
+                        type="button"
+                        disabled={!joinConfCode.trim()}
+                        onClick={() => joinConferenceByCode('audio')}
+                        title="Join Voice Conference"
+                        className={`h-8 px-2.5 rounded-xl border cursor-pointer disabled:opacity-40 ${iconBtn}`}
+                      >
+                        <Phone className="w-3.5 h-3.5 text-[#0B996E]" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!joinConfCode.trim()}
+                        onClick={() => joinConferenceByCode('video')}
+                        title="Join Video Conference"
+                        className={`h-8 px-2.5 rounded-xl cursor-pointer disabled:opacity-40 ${primaryPillBtn}`}
+                      >
+                        <Video className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Active Live Conferences */}
+                  {liveConferences.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="px-2 text-[10px] uppercase tracking-wider font-semibold text-[#0B996E]">
+                        Live Conferences ({liveConferences.length})
+                      </div>
+                      {liveConferences.map((conf) => (
+                        <div
+                          key={conf.confId}
+                          className={`p-2.5 rounded-xl border flex items-center justify-between gap-2 ${subSurface}`}
+                        >
+                          <div className="min-w-0">
+                            <div className={`font-semibold text-xs truncate ${textPrimary}`}>
+                              {conf.title}
+                            </div>
+                            <div className={`text-[10px] truncate ${textMuted}`}>
+                              {conf.count}/{conf.max} live • {conf.participants.join(', ')}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setActiveConference({
+                                confId: conf.confId,
+                                title: conf.title,
+                                callType: conf.callType
+                              })
+                            }
+                            className="px-3 py-1.5 rounded-full bg-[#0B996E] hover:bg-[#087F5B] text-white text-[11px] font-semibold cursor-pointer shrink-0"
+                          >
+                            Join
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Quick 1-on-1 Calls for Every Contact */}
+                  <div className="space-y-1.5">
+                    <div
+                      className={`px-2 text-[10px] uppercase tracking-wider font-semibold ${textMuted}`}
+                    >
+                      Quick 1-on-1 Call ({contacts.length})
+                    </div>
+                    {contacts.length === 0 ? (
+                      <p className={`p-5 text-center text-xs ${textMuted}`}>
+                        Add contacts in the Chats tab to call them directly from here.
+                      </p>
+                    ) : (
+                      contacts.map((c) => (
+                        <div
+                          key={c.username}
+                          className={`p-2.5 rounded-xl border flex items-center justify-between gap-2 ${subSurface}`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <div
+                              className={`relative w-9 h-9 rounded-full overflow-hidden flex items-center justify-center font-bold text-xs shrink-0 ${
+                                isDark
+                                  ? 'bg-[#1F2626] text-zinc-200'
+                                  : 'bg-[#EFECE1] text-[#3B382D]'
+                              }`}
+                            >
+                              {c.avatarData ? (
+                                <img
+                                  src={c.avatarData}
+                                  alt=""
+                                  className="w-full h-full object-cover"
+                                />
+                              ) : (
+                                (c.displayName || c.username).charAt(0).toUpperCase()
+                              )}
+                              <span
+                                className={`absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full border-2 ${
+                                  isDark ? 'border-[#0E1111]' : 'border-[#FAF9F5]'
+                                } ${c.online ? 'bg-[#0B996E]' : 'bg-zinc-400'}`}
+                              />
+                            </div>
+                            <div className="min-w-0">
+                              <div className={`font-semibold text-xs truncate ${textPrimary}`}>
+                                {c.displayName || c.username}
+                              </div>
+                              <div className={`text-[10px] font-mono truncate ${textMuted}`}>
+                                @{c.username} • {c.online ? 'Online' : 'Offline'}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => startCallWithPeer(c, 'audio')}
+                              title={`Voice call ${c.displayName || c.username}`}
+                              className={`w-8 h-8 rounded-full border flex items-center justify-center cursor-pointer ${iconBtn}`}
+                            >
+                              <Phone className="w-3.5 h-3.5 text-[#0B996E]" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => startCallWithPeer(c, 'video')}
+                              title={`Video call ${c.displayName || c.username}`}
+                              className={`w-8 h-8 rounded-full flex items-center justify-center cursor-pointer ${primaryPillBtn}`}
+                            >
+                              <Video className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* TAB 5: STATUSES */}
               {tab === 'statuses' && (
                 <StatusSection
                   statuses={statuses}
                   contacts={contacts}
                   currentUsername={user.username}
                   authHeaders={authHeaders}
-                  onRefresh={loadDirectory}
+                  onRefresh={loadStatusesOnly}
                   onScreenshotDetected={(ownerUsername) => {
                     socketRef.current?.emit('screenshot_alert', {
                       chatType: 'direct',
@@ -2462,6 +3136,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                 />
               )}
 
+              {/* TAB 6: AI */}
               {tab === 'ai' && (
                 <div
                   className={`p-4 rounded-2xl border text-xs space-y-2.5 ${subSurface} ${textMuted}`}
@@ -2641,124 +3316,315 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
             </form>
           </>
         ) : selectedRoomId ? (
-          /* VIEW B1: DISCORD-STYLE PUBLIC LIVE CHATROOM */
-          <>
-            <header
-              className={`h-16 px-3 sm:px-6 border-b flex items-center justify-between gap-2 shrink-0 ${borderClass}`}
-            >
-              <div className="flex items-center gap-2 min-w-0">
-                <button
-                  type="button"
-                  onClick={() => setSelectedRoomId(null)}
-                  className={`md:hidden w-9 h-9 rounded-full border flex items-center justify-center cursor-pointer shrink-0 ${iconBtn}`}
-                >
-                  <ArrowLeft className="w-4 h-4" />
-                </button>
-                <div className="min-w-0">
-                  <h2
-                    className={`font-bold text-sm sm:text-base flex items-center gap-1 truncate ${textPrimary}`}
+          /* VIEW B1: PUBLIC OR PRIVATE PASSKEY-PROTECTED LIVE ROOM */
+          <div className="relative flex-1 flex min-h-0">
+            <div className="flex-1 flex flex-col min-w-0">
+              <header
+                className={`h-16 px-3 sm:px-6 border-b flex items-center justify-between gap-2 shrink-0 ${borderClass}`}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedRoomId(null);
+                      setActiveRoomMeta(null);
+                      setShowRoomAdmin(false);
+                    }}
+                    className={`md:hidden w-9 h-9 rounded-full border flex items-center justify-center cursor-pointer shrink-0 ${iconBtn}`}
                   >
-                    <Hash className="w-4 h-4 text-[#0B996E] shrink-0" /> {selectedRoomId}
-                  </h2>
-                  <p className={`text-[11px] truncate ${textMuted}`}>
-                    Public Live Chatroom • Voice &amp; Video Lounge (up to 6)
-                  </p>
+                    <ArrowLeft className="w-4 h-4" />
+                  </button>
+                  <div className="min-w-0">
+                    <h2
+                      className={`font-bold text-sm sm:text-base flex items-center gap-1.5 truncate ${textPrimary}`}
+                    >
+                      {activeRoomMeta?.isPrivate ? (
+                        <Lock className="w-4 h-4 text-[#5B5CE6] shrink-0" />
+                      ) : (
+                        <Hash className="w-4 h-4 text-[#0B996E] shrink-0" />
+                      )}
+                      <span className="truncate">{selectedRoomId}</span>
+                      {activeRoomMeta?.locked && (
+                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-600 font-semibold">
+                          Locked
+                        </span>
+                      )}
+                    </h2>
+                    <p className={`text-[11px] truncate ${textMuted}`}>
+                      {activeRoomMeta?.isPrivate ? 'Private Passkey Room' : 'Public Live Room'} •{' '}
+                      {activeRoomMeta?.memberCount || 1} members • Voice &amp; Video (up to 6)
+                    </p>
+                  </div>
                 </div>
-              </div>
 
-              <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={() =>
-                    setActiveConference({
-                      confId: `room:${selectedRoomId}`,
-                      title: `#${selectedRoomId} Voice Lounge`,
-                      callType: 'audio'
-                    })
-                  }
-                  className={`h-9 px-3 rounded-full border text-xs font-semibold flex items-center gap-1.5 cursor-pointer ${iconBtn}`}
-                >
-                  <Phone className="w-3.5 h-3.5 text-[#0B996E]" />
-                  <span className="hidden sm:inline">Voice</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setActiveConference({
-                      confId: `room:${selectedRoomId}`,
-                      title: `#${selectedRoomId} Video Lounge`,
-                      callType: 'video'
-                    })
-                  }
-                  className={`h-9 px-3 rounded-full text-xs font-semibold flex items-center gap-1.5 cursor-pointer ${primaryPillBtn}`}
-                >
-                  <Video className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Video</span>
-                </button>
-              </div>
-            </header>
-
-            <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-2.5" style={canvasStyle}>
-              {roomMessages.length === 0 ? (
-                <div className={`text-center py-12 text-xs ${textMuted}`}>
-                  Welcome to #{selectedRoomId}! Say hi or join the Voice/Video Lounge above.
-                </div>
-              ) : (
-                roomMessages.map((m) => (
-                  <div
-                    key={m.id}
-                    className={`flex ${m.sender === user.username ? 'justify-end' : 'justify-start'}`}
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setActiveConference({
+                        confId: `room:${selectedRoomId}`,
+                        title: `#${selectedRoomId} Voice Lounge`,
+                        callType: 'audio'
+                      })
+                    }
+                    className={`h-9 px-3 rounded-full border text-xs font-semibold flex items-center gap-1.5 cursor-pointer ${iconBtn}`}
                   >
-                    <div
-                      className={`max-w-lg rounded-2xl px-4 py-2 text-sm shadow-xs ${
-                        m.sender === user.username
-                          ? 'bg-[#0B996E] text-white rounded-br-sm'
-                          : isDark
-                          ? 'bg-[#1A2020] border border-[#283030] text-zinc-100 rounded-bl-sm'
-                          : 'bg-white border border-[#E7E7E1] text-[#1B1B1B] rounded-bl-sm'
+                    <Phone className="w-3.5 h-3.5 text-[#0B996E]" />
+                    <span className="hidden sm:inline">Voice</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setActiveConference({
+                        confId: `room:${selectedRoomId}`,
+                        title: `#${selectedRoomId} Video Lounge`,
+                        callType: 'video'
+                      })
+                    }
+                    className={`h-9 px-3 rounded-full text-xs font-semibold flex items-center gap-1.5 cursor-pointer ${primaryPillBtn}`}
+                  >
+                    <Video className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Video</span>
+                  </button>
+                  {activeRoomMeta?.isAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => setShowRoomAdmin((v) => !v)}
+                      title="Room Admin Controls"
+                      className={`h-9 px-3 rounded-full border text-xs font-semibold flex items-center gap-1.5 cursor-pointer ${
+                        showRoomAdmin
+                          ? 'bg-[#DCFCE7] border-[#0B996E] text-[#065F46]'
+                          : iconBtn
                       }`}
                     >
-                      {m.sender !== user.username && (
-                        <div className="text-[11px] font-semibold text-[#0B996E] mb-0.5">
-                          {m.displayName} <span className="font-mono opacity-70">@{m.sender}</span>
+                      <Crown className="w-3.5 h-3.5 text-amber-500" />
+                      <span className="hidden sm:inline">Admin</span>
+                    </button>
+                  )}
+                </div>
+              </header>
+
+              <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-2.5" style={canvasStyle}>
+                {roomMessages.length === 0 ? (
+                  <div className={`text-center py-12 text-xs ${textMuted}`}>
+                    Welcome to #{selectedRoomId}! Say hi or join the Voice/Video Lounge above.
+                  </div>
+                ) : (
+                  roomMessages.map((m) => (
+                    <div
+                      key={m.id}
+                      className={`flex ${
+                        m.sender === 'system'
+                          ? 'justify-center'
+                          : m.sender === user.username
+                          ? 'justify-end'
+                          : 'justify-start'
+                      }`}
+                    >
+                      {m.sender === 'system' ? (
+                        <div className="px-3 py-1 rounded-full bg-amber-500/15 text-amber-600 text-[11px] font-semibold">
+                          {m.text}
+                        </div>
+                      ) : (
+                        <div
+                          className={`max-w-lg rounded-2xl px-4 py-2 text-sm shadow-xs ${
+                            m.sender === user.username
+                              ? 'bg-[#0B996E] text-white rounded-br-sm'
+                              : isDark
+                              ? 'bg-[#1A2020] border border-[#283030] text-zinc-100 rounded-bl-sm'
+                              : 'bg-white border border-[#E7E7E1] text-[#1B1B1B] rounded-bl-sm'
+                          }`}
+                        >
+                          {m.sender !== user.username && (
+                            <div className="text-[11px] font-semibold text-[#0B996E] mb-0.5">
+                              {m.displayName}{' '}
+                              <span className="font-mono opacity-70">@{m.sender}</span>
+                            </div>
+                          )}
+                          <p className="whitespace-pre-wrap break-words">{m.text}</p>
                         </div>
                       )}
-                      <p className="whitespace-pre-wrap break-words">{m.text}</p>
                     </div>
-                  </div>
-                ))
-              )}
-              <div ref={messagesEndRef} />
+                  ))
+                )}
+                <div ref={messagesEndRef} />
+              </div>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!roomDraft.trim()) return;
+                  socketRef.current?.emit('room:message', {
+                    roomId: selectedRoomId,
+                    text: roomDraft.trim(),
+                    displayName: profile.displayName || user.username
+                  });
+                  setRoomDraft('');
+                }}
+                className={`p-3 sm:p-4 border-t flex items-center gap-2 ${borderClass}`}
+              >
+                <input
+                  type="text"
+                  value={roomDraft}
+                  onChange={(e) => setRoomDraft(e.target.value)}
+                  placeholder={`Message #${selectedRoomId}...`}
+                  className={`flex-1 min-w-0 h-10 px-4 rounded-full border text-sm focus:outline-none focus:border-[#0B996E] ${subSurface} ${textPrimary}`}
+                />
+                <button
+                  type="submit"
+                  className={`h-10 px-4 sm:px-5 rounded-full text-sm font-semibold flex items-center gap-1.5 cursor-pointer shrink-0 ${primaryPillBtn}`}
+                >
+                  <Send className="w-4 h-4" /> <span className="hidden sm:inline">Send</span>
+                </button>
+              </form>
             </div>
 
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (!roomDraft.trim()) return;
-                socketRef.current?.emit('room:message', {
-                  roomId: selectedRoomId,
-                  text: roomDraft.trim(),
-                  displayName: profile.displayName || user.username
-                });
-                setRoomDraft('');
-              }}
-              className={`p-3 sm:p-4 border-t flex items-center gap-2 ${borderClass}`}
-            >
-              <input
-                type="text"
-                value={roomDraft}
-                onChange={(e) => setRoomDraft(e.target.value)}
-                placeholder={`Message #${selectedRoomId}...`}
-                className={`flex-1 min-w-0 h-10 px-4 rounded-full border text-sm focus:outline-none focus:border-[#0B996E] ${subSurface} ${textPrimary}`}
-              />
-              <button
-                type="submit"
-                className={`h-10 px-4 sm:px-5 rounded-full text-sm font-semibold flex items-center gap-1.5 cursor-pointer shrink-0 ${primaryPillBtn}`}
+            {/* ROOM ADMIN CONTROL DRAWER */}
+            {showRoomAdmin && activeRoomMeta?.isAdmin && (
+              <aside
+                className={`fixed inset-0 z-30 lg:static lg:w-76 border-l flex flex-col shrink-0 overflow-y-auto ${cardSurface}`}
               >
-                <Send className="w-4 h-4" /> <span className="hidden sm:inline">Send</span>
-              </button>
-            </form>
-          </>
+                <div
+                  className={`h-16 px-4 border-b flex items-center justify-between shrink-0 ${borderClass}`}
+                >
+                  <span className="text-xs font-bold uppercase tracking-wider flex items-center gap-1.5 text-amber-600">
+                    <Crown className="w-4 h-4" /> Room Admin
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowRoomAdmin(false)}
+                    className={`p-1.5 rounded-full cursor-pointer ${textMuted}`}
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className={`p-4 border-b space-y-2.5 ${borderClass}`}>
+                  <div className={`text-[11px] uppercase font-semibold ${textMuted}`}>
+                    Room Access Controls
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      socketRef.current?.emit('room:toggle_lock', {
+                        roomId: activeRoomMeta.id,
+                        locked: !activeRoomMeta.locked
+                      })
+                    }
+                    className={`w-full py-2 px-3 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer ${
+                      activeRoomMeta.locked
+                        ? 'bg-amber-500/15 border-amber-400 text-amber-600'
+                        : `${subSurface} ${textPrimary}`
+                    }`}
+                  >
+                    {activeRoomMeta.locked ? (
+                      <>
+                        <Unlock className="w-3.5 h-3.5" /> Unlock Room (Allow New Joins)
+                      </>
+                    ) : (
+                      <>
+                        <Lock className="w-3.5 h-3.5" /> Lock Room (Block New Joins)
+                      </>
+                    )}
+                  </button>
+
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (adminNewPasskey.trim().length < 3) return;
+                      socketRef.current?.emit('room:change_passkey', {
+                        roomId: activeRoomMeta.id,
+                        isPrivate: true,
+                        passkey: adminNewPasskey.trim()
+                      });
+                      setAdminNewPasskey('');
+                    }}
+                    className="space-y-2 pt-1"
+                  >
+                    <input
+                      type="password"
+                      value={adminNewPasskey}
+                      onChange={(e) => setAdminNewPasskey(e.target.value)}
+                      placeholder="New passkey (min 3 chars)"
+                      className={`w-full h-9 px-3 rounded-xl border text-xs focus:outline-none focus:border-[#5B5CE6] ${subSurface} ${textPrimary}`}
+                    />
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="submit"
+                        disabled={adminNewPasskey.trim().length < 3}
+                        className={`py-1.5 rounded-full text-[11px] font-semibold cursor-pointer disabled:opacity-40 ${primaryPillBtn}`}
+                      >
+                        Set Private Key
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          socketRef.current?.emit('room:change_passkey', {
+                            roomId: activeRoomMeta.id,
+                            isPrivate: false,
+                            passkey: ''
+                          })
+                        }
+                        className={`py-1.5 rounded-full border text-[11px] font-semibold cursor-pointer ${subSurface} ${textPrimary}`}
+                      >
+                        Make Public
+                      </button>
+                    </div>
+                  </form>
+                </div>
+
+                <div className={`p-4 border-b space-y-2 ${borderClass}`}>
+                  <div className={`text-[11px] uppercase font-semibold ${textMuted}`}>
+                    Members ({activeRoomMeta.members.length})
+                  </div>
+                  <div className="space-y-1.5">
+                    {activeRoomMeta.members.map((member) => {
+                      const isSelf = member === user.username;
+                      const isOwner = member === activeRoomMeta.createdBy;
+                      return (
+                        <div
+                          key={member}
+                          className={`p-2 rounded-xl border flex items-center justify-between text-xs ${subSurface}`}
+                        >
+                          <span className={`font-mono truncate ${textPrimary}`}>
+                            @{member} {isSelf && '(You)'} {isOwner && '👑'}
+                          </span>
+                          {!isSelf && !isOwner && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                socketRef.current?.emit('room:kick', {
+                                  roomId: activeRoomMeta.id,
+                                  targetUsername: member
+                                })
+                              }
+                              className="px-2.5 py-1 rounded-full bg-red-500/15 hover:bg-red-600 text-red-600 hover:text-white text-[10px] font-bold cursor-pointer transition"
+                            >
+                              Kick
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="p-4">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (window.confirm(`Delete room #${activeRoomMeta.name} for everyone?`)) {
+                        socketRef.current?.emit('room:delete', { roomId: activeRoomMeta.id });
+                      }
+                    }}
+                    className="w-full py-2.5 rounded-full bg-red-600 hover:bg-red-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" /> Delete Room
+                  </button>
+                </div>
+              </aside>
+            )}
+          </div>
         ) : selectedContact || selectedGroup ? (
           /* VIEW B2: DIRECT OR GROUP E2EE CONVERSATION */
           <div className="relative flex-1 flex min-h-0">
@@ -2770,6 +3636,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                   <button
                     type="button"
                     onClick={() => {
+                      stopTypingNow();
                       setSelectedContact(null);
                       setSelectedGroup(null);
                       setShowContactInfo(false);
@@ -2790,15 +3657,23 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                     className="flex items-center gap-3 min-w-0 cursor-pointer"
                   >
                     <div
-                      className={`w-9 h-9 rounded-full flex items-center justify-center font-bold text-sm shrink-0 ${
+                      className={`w-9 h-9 rounded-full overflow-hidden flex items-center justify-center font-bold text-sm shrink-0 ${
                         isDark ? 'bg-[#1D2A26] text-emerald-300' : 'bg-[#DCFCE7] text-[#065F46]'
                       }`}
                     >
-                      {selectedContact
-                        ? (selectedContact.displayName || selectedContact.username)
-                            .charAt(0)
-                            .toUpperCase()
-                        : selectedGroup?.name.charAt(0).toUpperCase()}
+                      {selectedContact?.avatarData ? (
+                        <img
+                          src={selectedContact.avatarData}
+                          alt=""
+                          className="w-full h-full object-cover"
+                        />
+                      ) : selectedContact ? (
+                        (selectedContact.displayName || selectedContact.username)
+                          .charAt(0)
+                          .toUpperCase()
+                      ) : (
+                        selectedGroup?.name.charAt(0).toUpperCase()
+                      )}
                     </div>
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
@@ -2823,10 +3698,10 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                             <span className="text-[#0B996E] font-semibold">typing...</span>
                           ) : selectedContact.online ? (
                             <span className="text-[#0B996E] font-medium">
-                              Online • RSA-2048 Verified
+                              Online{selectedContact.bio ? ` • ${selectedContact.bio}` : ' • RSA-2048 Verified'}
                             </span>
                           ) : (
-                            `@${selectedContact.username} • Offline E2EE`
+                            selectedContact.bio || `@${selectedContact.username} • Offline E2EE`
                           )
                         ) : (
                           <span>
@@ -3160,7 +4035,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                                             }
                                             className="w-full text-left px-3 py-1.5 rounded-lg bg-black/10 hover:bg-black/20 text-xs cursor-pointer transition"
                                           >
-                                            • {opt}
+                                            - {opt}
                                           </button>
                                         ))}
                                       </div>
@@ -3315,11 +4190,32 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                   draft={draft}
                   onDraftChange={(val) => {
                     setDraft(val);
-                    if (selectedContact) {
+                    if (!selectedContact) return;
+                    const peerName = selectedContact.username;
+
+                    if (typingIdleTimerRef.current) {
+                      window.clearTimeout(typingIdleTimerRef.current);
+                      typingIdleTimerRef.current = null;
+                    }
+
+                    if (val.trim().length > 0) {
+                      typingTargetRef.current = peerName;
                       socketRef.current?.emit('typing', {
-                        to: selectedContact.username,
-                        isTyping: val.length > 0
+                        to: peerName,
+                        isTyping: true
                       });
+                      // Auto-clear after 2 seconds of typing inactivity
+                      typingIdleTimerRef.current = window.setTimeout(() => {
+                        socketRef.current?.emit('typing', {
+                          to: peerName,
+                          isTyping: false
+                        });
+                        if (typingTargetRef.current === peerName) {
+                          typingTargetRef.current = null;
+                        }
+                      }, 2000);
+                    } else {
+                      stopTypingNow();
                     }
                   }}
                   onSendText={(text) => sendEncryptedContent(text, 'text')}
@@ -3355,10 +4251,10 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
               )}
             </div>
 
-            {/* RIGHT DRAWER 1: DIRECT PEER SECURITY INFO */}
+            {/* RIGHT DRAWER 1: DIRECT PEER SECURITY INFO + LIVE BIO */}
             {showContactInfo && selectedContact && (
               <aside
-                className={`fixed inset-0 z-30 lg:static lg:w-72 border-l flex flex-col shrink-0 ${cardSurface}`}
+                className={`fixed inset-0 z-30 lg:static lg:w-72 border-l flex flex-col shrink-0 overflow-y-auto ${cardSurface}`}
               >
                 <div
                   className={`h-16 px-4 border-b flex items-center justify-between shrink-0 ${borderClass}`}
@@ -3378,13 +4274,21 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                   className={`p-6 flex flex-col items-center text-center border-b ${borderClass}`}
                 >
                   <div
-                    className={`w-20 h-20 rounded-3xl flex items-center justify-center text-3xl font-bold mb-3 ${
+                    className={`w-20 h-20 rounded-3xl overflow-hidden flex items-center justify-center text-3xl font-bold mb-3 ${
                       isDark ? 'bg-[#1D2A26] text-emerald-300' : 'bg-[#DCFCE7] text-[#065F46]'
                     }`}
                   >
-                    {(selectedContact.displayName || selectedContact.username)
-                      .charAt(0)
-                      .toUpperCase()}
+                    {selectedContact.avatarData ? (
+                      <img
+                        src={selectedContact.avatarData}
+                        alt=""
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      (selectedContact.displayName || selectedContact.username)
+                        .charAt(0)
+                        .toUpperCase()
+                    )}
                   </div>
                   <h3 className={`font-bold text-sm ${textPrimary}`}>
                     {selectedContact.displayName || selectedContact.username}
@@ -3392,6 +4296,16 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                   <p className={`text-xs font-mono mt-0.5 ${textMuted}`}>
                     @{selectedContact.username}
                   </p>
+                  {selectedContact.bio && (
+                    <div
+                      className={`mt-3 w-full px-3 py-2 rounded-xl border text-xs ${subSurface} ${textPrimary}`}
+                    >
+                      <div className={`text-[10px] uppercase font-semibold mb-0.5 ${textMuted}`}>
+                        Bio / Status Line
+                      </div>
+                      {selectedContact.bio}
+                    </div>
+                  )}
                 </div>
                 <div className="p-5 space-y-3 text-xs">
                   <div className="text-[#0B996E] font-semibold flex items-center gap-1.5">
@@ -4031,16 +4945,25 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                     Hello {profile.displayName}
                   </h1>
                   <p className={`text-xs sm:text-sm mt-1 ${textMuted}`}>
-                    Your zero-knowledge Xongjog vault is unlocked and ready.
+                    {profile.about || 'Your zero-knowledge Xongjog vault is unlocked and ready.'}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setShowGroupModal(true)}
-                  className={`h-10 px-5 rounded-full text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition ${primaryPillBtn}`}
-                >
-                  <Plus className="w-4 h-4" /> Create Group
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => startInstantConference('video')}
+                    className={`h-10 px-4 rounded-full border text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition ${iconBtn}`}
+                  >
+                    <Video className="w-4 h-4 text-[#0B996E]" /> New Meet (6)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowGroupModal(true)}
+                    className={`h-10 px-5 rounded-full text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition ${primaryPillBtn}`}
+                  >
+                    <Plus className="w-4 h-4" /> Create Group
+                  </button>
+                </div>
               </div>
 
               <div
@@ -4073,19 +4996,19 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                     <div>
                       <div className="text-3xl font-black text-[#0B996E] leading-none mb-3">1</div>
                       <h3 className={`font-bold text-sm ${textPrimary}`}>
-                        Start a private E2EE chat
+                        1-on-1 Calls &amp; 6-Person Conferences
                       </h3>
                       <p className={`text-xs mt-1 leading-relaxed ${textMuted}`}>
-                        Search any Xongjog ID in the left sidebar to message, share up to 100 GB
-                        via WebRTC P2P, or translate messages privately.
+                        Open the Calls tab to call any contact directly or spin up an instant
+                        6-person voice/video conference with a shareable code.
                       </p>
                     </div>
                     <button
                       type="button"
-                      onClick={() => setTab('chats')}
+                      onClick={() => setTab('calls')}
                       className="inline-flex items-center gap-1 text-xs font-semibold text-[#5B5CE6] hover:underline cursor-pointer w-fit"
                     >
-                      Open Chats <ArrowRight className="w-3.5 h-3.5" />
+                      Open Calls Hub <ArrowRight className="w-3.5 h-3.5" />
                     </button>
                   </div>
 
@@ -4095,11 +5018,11 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                     <div>
                       <div className="text-3xl font-black text-[#0B996E] leading-none mb-3">2</div>
                       <h3 className={`font-bold text-sm ${textPrimary}`}>
-                        Drop into Live Rooms (up to 6)
+                        Public &amp; Private Passkey Rooms
                       </h3>
                       <p className={`text-xs mt-1 leading-relaxed ${textMuted}`}>
-                        Join open Discord-style rooms with one-click Voice &amp; Video Lounges or
-                        ask @XongjogAI anything.
+                        Join open public rooms directly or create passkey-protected private rooms
+                        with full Room Admin controls.
                       </p>
                     </div>
                     <button
@@ -4134,7 +5057,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                   <div
                     className={`text-[11px] font-semibold uppercase tracking-wider ${textMuted}`}
                   >
-                    Public Live Rooms
+                    Live Rooms
                   </div>
                   <div className={`text-2xl font-bold mt-1 ${textPrimary}`}>{liveRooms.length}</div>
                 </div>
@@ -4143,6 +5066,59 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
           </div>
         )}
       </main>
+
+      {/* PRIVATE ROOM PASSKEY UNLOCK MODAL */}
+      {roomPasskeyPrompt && (
+        <div
+          onClick={() => setRoomPasskeyPrompt(null)}
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <form
+            onSubmit={handleSubmitRoomPasskey}
+            onClick={(e) => e.stopPropagation()}
+            className={`w-full max-w-sm rounded-3xl border p-6 space-y-4 shadow-2xl ${cardSurface}`}
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <KeyRound className="w-5 h-5 text-[#5B5CE6]" />
+                <h3 className={`font-bold text-base ${textPrimary}`}>
+                  Unlock #{roomPasskeyPrompt.name}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRoomPasskeyPrompt(null)}
+                className={`p-1.5 rounded-full cursor-pointer ${textMuted}`}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className={`text-xs ${textMuted}`}>
+              This is a private room. Enter the room passkey to join.
+            </p>
+            {roomPasskeyError && (
+              <div className="p-2.5 rounded-xl bg-red-500/10 border border-red-500/30 text-red-500 text-xs">
+                {roomPasskeyError}
+              </div>
+            )}
+            <input
+              type="password"
+              required
+              value={roomPasskeyInput}
+              onChange={(e) => setRoomPasskeyInput(e.target.value)}
+              placeholder="Enter room passkey..."
+              autoFocus
+              className={`w-full h-10 px-3.5 rounded-xl border text-sm focus:outline-none focus:border-[#5B5CE6] ${subSurface} ${textPrimary}`}
+            />
+            <button
+              type="submit"
+              className={`w-full h-10 rounded-full text-sm font-semibold cursor-pointer ${primaryPillBtn}`}
+            >
+              Unlock &amp; Join Room
+            </button>
+          </form>
+        </div>
+      )}
 
       {/* RIGHT-CLICK MESSAGE CONTEXT MENU */}
       {contextMenu && (

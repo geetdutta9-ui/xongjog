@@ -1,9 +1,9 @@
 /**
- * FILE: server/routes/social.js
- * PURPOSE: Scalable Social & Messaging REST APIs — @username Discovery,
- *          Saved Contacts, Offline Encrypted History, Telegram-Style Group Search,
- *          WhatsApp-Style Group Permissions, Sole-Admin Guard, Destroy Group,
- *          and Telegram/WhatsApp Hybrid Stories.
+- FILE: server/routes/social.js
+- PURPOSE: Scalable Social & Messaging REST APIs — Real-Time Profile/Bio Sync,
+-          @username Discovery, Saved Contacts, Offline Encrypted History,
+-          Telegram-Style Group Search, WhatsApp-Style Group Permissions,
+-          Sole-Admin Guard, Destroy Group, and Real-Time Stories.
  */
 
 const express = require('express');
@@ -20,6 +20,69 @@ async function notifyGroupMembers(req, groupId, extraUsernames = []) {
   const targets = new Set([...members, ...extraUsernames]);
   targets.forEach((uname) => io.to(`user:${uname}`).emit('groups_updated'));
 }
+
+// --- SECTION 0: Real-Time Profile, Bio & Avatar Sync ---
+router.get('/profile', async (req, res) => {
+  try {
+    const me = await db.findUser(req.user.username);
+    if (!me) return res.status(404).json({ error: 'User not found.' });
+    res.json({
+      profile: {
+        username: me.username,
+        displayName: me.display_name,
+        bio: me.bio || '',
+        avatarData: me.avatar_data || null
+      }
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.patch('/profile', async (req, res) => {
+  try {
+    const displayName =
+      typeof req.body.displayName === 'string'
+        ? req.body.displayName.trim().slice(0, 80)
+        : undefined;
+    const bio =
+      typeof req.body.bio === 'string'
+        ? req.body.bio.trim().slice(0, 160)
+        : undefined;
+    const avatarData =
+      req.body.avatarData !== undefined ? req.body.avatarData : undefined;
+
+    if (displayName === undefined && bio === undefined && avatarData === undefined) {
+      return res.status(400).json({ error: 'Provide displayName, bio, or avatarData to update.' });
+    }
+
+    const updated = await db.updateUserProfile(req.user.username, {
+      displayName,
+      bio,
+      avatarData
+    });
+
+    if (!updated) {
+      return res.status(404).json({ error: 'User not found.' });
+    }
+
+    const payload = {
+      username: updated.username,
+      displayName: updated.display_name,
+      bio: updated.bio || '',
+      avatarData: updated.avatar_data || null
+    };
+
+    const io = req.app.get('io');
+    if (io) {
+      io.emit('profile_updated', payload);
+    }
+
+    res.json({ ok: true, profile: payload });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
 
 // --- SECTION 1: Scalable @username Search & Saved Contacts ---
 router.get('/users/search', async (req, res) => {
@@ -73,7 +136,8 @@ router.post('/contacts', async (req, res) => {
         id: targetUser.id,
         username: targetUser.username,
         displayName: targetUser.display_name,
-        bio: targetUser.bio,
+        bio: targetUser.bio || '',
+        avatarData: targetUser.avatar_data || null,
         rsaEncPub: targetUser.rsa_enc_pub,
         rsaSignPub: targetUser.rsa_sign_pub,
         lastSeen: targetUser.last_seen,
@@ -142,7 +206,10 @@ router.delete('/messages/:packetId', async (req, res) => {
       }
     }
     if (!allowed) {
-      return res.status(403).json({ error: 'You can only permanently delete your own messages (or any message as a Group Admin).' });
+      return res.status(403).json({
+        error:
+          'You can only permanently delete your own messages (or any message as a Group Admin).'
+      });
     }
 
     await db.deleteMessagePermanent(packetId);
@@ -224,7 +291,9 @@ router.post('/groups', async (req, res) => {
     }
 
     if (normalizedMembers.length > db.MAX_GROUP_MEMBERS) {
-      return res.status(400).json({ error: `Max group capacity is ${db.MAX_GROUP_MEMBERS} members.` });
+      return res
+        .status(400)
+        .json({ error: `Max group capacity is ${db.MAX_GROUP_MEMBERS} members.` });
     }
 
     const group = await db.createGroup({
@@ -262,7 +331,9 @@ router.post('/groups/:id/join-request', async (req, res) => {
 
     const count = await db.getGroupMemberCount(groupId);
     if (count >= db.MAX_GROUP_MEMBERS) {
-      return res.status(400).json({ error: `This group is full (${db.MAX_GROUP_MEMBERS} members).` });
+      return res
+        .status(400)
+        .json({ error: `This group is full (${db.MAX_GROUP_MEMBERS} members).` });
     }
 
     await db.createGroupJoinRequest(groupId, req.user.username, req.user.username);
@@ -455,7 +526,9 @@ router.delete('/groups/:id', async (req, res) => {
     const groupId = Number(req.params.id);
     const actor = await db.getGroupMembership(groupId, req.user.username);
     if (!actor || (actor.role !== 'owner' && actor.role !== 'admin')) {
-      return res.status(403).json({ error: 'Only a group admin can permanently destroy this group.' });
+      return res
+        .status(403)
+        .json({ error: 'Only a group admin can permanently destroy this group.' });
     }
 
     const formerMembers = await db.getGroupMemberUsernames(groupId);
@@ -524,7 +597,7 @@ router.get('/channels', async (_req, res) => {
   }
 });
 
-// --- SECTION 5: Ephemeral Stories & Statuses ---
+// --- SECTION 5: Real-Time Ephemeral Stories & Statuses ---
 router.get('/statuses', async (req, res) => {
   try {
     const statuses = await db.getActiveStatuses(req.user.username);
@@ -542,11 +615,12 @@ router.post('/statuses', async (req, res) => {
       return res.status(400).json({ error: 'Status text or media is required.' });
     }
 
+    const me = await db.findUser(req.user.username);
     const status = await db.createStatus({
       username: req.user.username,
-      displayName: req.user.displayName,
+      displayName: req.body.displayName || me?.display_name || req.user.displayName,
       content,
-      bgTheme: req.body.bgTheme || req.body.bg_theme || 'indigo',
+      bgTheme: req.body.bgTheme || req.body.bg_theme || 'emerald',
       mediaType: req.body.mediaType || 'text',
       mediaData,
       durationHours: req.body.durationHours || 24,
@@ -557,7 +631,10 @@ router.post('/statuses', async (req, res) => {
     });
 
     const io = req.app.get('io');
-    if (io) io.emit('status_added', status);
+    if (io) {
+      io.emit('status_added', status);
+      io.emit('statuses_updated', { action: 'created', id: status.id, by: req.user.username });
+    }
 
     res.status(201).json({ status });
   } catch (err) {
@@ -569,6 +646,10 @@ router.post('/statuses/:id/view', async (req, res) => {
   try {
     if (!req.body?.stealth) {
       await db.markStatusViewed(req.params.id, req.user.username);
+      const io = req.app.get('io');
+      if (io) {
+        io.emit('statuses_updated', { action: 'viewed', id: Number(req.params.id) });
+      }
     }
     res.json({ ok: true });
   } catch (err) {
@@ -579,6 +660,10 @@ router.post('/statuses/:id/view', async (req, res) => {
 router.delete('/statuses/:id', async (req, res) => {
   try {
     await db.deleteStatus(req.params.id, req.user.username);
+    const io = req.app.get('io');
+    if (io) {
+      io.emit('statuses_updated', { action: 'deleted', id: Number(req.params.id) });
+    }
     res.json({ ok: true });
   } catch (err) {
     res.status(500).json({ error: err.message });

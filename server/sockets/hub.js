@@ -1,8 +1,9 @@
 /**
- * FILE: server/sockets/hub.js
- * PURPOSE: Real-Time WebSocket Hub — E2EE Direct & Group Messaging,
- *          1-on-1 WebRTC Calling, 6-Person Mesh Conference Calls,
- *          Discord-Style Public Live Rooms, and Admin MITM Sniffer.
+- FILE: server/sockets/hub.js
+- PURPOSE: Real-Time WebSocket Hub — E2EE Direct & Group Messaging,
+-          1-on-1 WebRTC Calling, 6-Person Mesh Conference Calls,
+-          Public & Private Passkey-Protected Live Rooms with Room Admin Powers,
+-          and Admin MITM Sniffer.
  */
 
 const crypto = require('crypto');
@@ -14,7 +15,7 @@ const MAX_CONFERENCE_PEERS = 6;
 function attachSocketHub(io, app) {
   const onlineSockets = new Map();
 
-  // Discord-Style Public Live Rooms (in-memory, instant drop-in)
+  // Live Rooms (Public + Private Passkey-Protected)
   const liveRooms = new Map([
     [
       'general',
@@ -22,6 +23,12 @@ function attachSocketHub(io, app) {
         id: 'general',
         name: 'general',
         topic: 'Open hangout for everyone on Xongjog',
+        isPrivate: false,
+        passkey: '',
+        locked: false,
+        createdBy: 'system',
+        members: new Set(),
+        kicked: new Set(),
         messages: []
       }
     ],
@@ -31,6 +38,12 @@ function attachSocketHub(io, app) {
         id: 'tech-talk',
         name: 'tech-talk',
         topic: 'Coding, networking, security & project demos',
+        isPrivate: false,
+        passkey: '',
+        locked: false,
+        createdBy: 'system',
+        members: new Set(),
+        kicked: new Set(),
         messages: []
       }
     ],
@@ -40,6 +53,12 @@ function attachSocketHub(io, app) {
         id: 'campus-lounge',
         name: 'campus-lounge',
         topic: 'Casual chat & group study voice sessions',
+        isPrivate: false,
+        passkey: '',
+        locked: false,
+        createdBy: 'system',
+        members: new Set(),
+        kicked: new Set(),
         messages: []
       }
     ],
@@ -49,12 +68,19 @@ function attachSocketHub(io, app) {
         id: 'study-hall',
         name: 'study-hall',
         topic: 'Focused study room with audio/video lounge',
+        isPrivate: false,
+        passkey: '',
+        locked: false,
+        createdBy: 'system',
+        members: new Set(),
+        kicked: new Set(),
         messages: []
       }
     ]
   ]);
 
-  // Active 6-person WebRTC Mesh Conferences: confId -> Map(socketId -> { socketId, username, displayName, callType })
+  // Active 6-person WebRTC Mesh Conferences:
+  // confId -> { title, callType, peers: Map(socketId -> { socketId, username, displayName, callType }) }
   const confRooms = new Map();
 
   const mitmState = {
@@ -68,36 +94,99 @@ function attachSocketHub(io, app) {
     return Boolean(set && set.size > 0);
   }
 
-  function getRoomListPayload() {
-    return Array.from(liveRooms.values()).map((r) => {
-      const conf = confRooms.get(`room:${r.id}`);
-      const activeConfPeers = conf ? Array.from(conf.values()) : [];
-      return {
-        id: r.id,
-        name: r.name,
-        topic: r.topic,
-        messageCount: r.messages.length,
-        callCount: activeConfPeers.length,
-        callType: activeConfPeers[0]?.callType || null
-      };
-    });
+  function isRoomAdmin(room, username, role) {
+    if (!room) return false;
+    return role === 'admin' || room.createdBy === String(username || '').toLowerCase();
+  }
+
+  function serializeRoomSummary(r, viewerUsername, viewerRole) {
+    const conf = confRooms.get(`room:${r.id}`);
+    const activeConfPeers = conf ? Array.from(conf.peers.values()) : [];
+    const viewer = String(viewerUsername || '').toLowerCase();
+    const admin = isRoomAdmin(r, viewer, viewerRole);
+    const hasAccess = !r.isPrivate || admin || r.members.has(viewer);
+    return {
+      id: r.id,
+      name: r.name,
+      topic: r.topic,
+      isPrivate: Boolean(r.isPrivate),
+      locked: Boolean(r.locked),
+      createdBy: r.createdBy,
+      isAdmin: admin,
+      hasAccess,
+      memberCount: r.members.size,
+      members: hasAccess ? Array.from(r.members) : [],
+      messageCount: r.messages.length,
+      callCount: activeConfPeers.length,
+      callType: activeConfPeers[0]?.callType || null
+    };
+  }
+
+  // Returns ALL public rooms + any private rooms the user created or already unlocked
+  function getRoomListPayload(viewerUsername, viewerRole) {
+    const viewer = String(viewerUsername || '').toLowerCase();
+    return Array.from(liveRooms.values())
+      .filter((r) => !r.isPrivate || r.createdBy === viewer || r.members.has(viewer) || viewerRole === 'admin')
+      .map((r) => serializeRoomSummary(r, viewer, viewerRole));
   }
 
   function broadcastRoomList() {
-    io.emit('room:list', getRoomListPayload());
+    for (const [, sock] of io.sockets.sockets) {
+      if (sock.user) {
+        sock.emit('room:list', getRoomListPayload(sock.user.username, sock.user.role));
+      }
+    }
+  }
+
+  function broadcastRoomMeta(room) {
+    const roomSockets = io.sockets.adapter.rooms.get(`live:${room.id}`);
+    if (!roomSockets) return;
+    for (const sid of roomSockets) {
+      const sock = io.sockets.sockets.get(sid);
+      if (sock?.user) {
+        sock.emit('room:meta', serializeRoomSummary(room, sock.user.username, sock.user.role));
+      }
+    }
+  }
+
+  function getActiveConferencesPayload() {
+    const list = [];
+    for (const [confId, entry] of confRooms.entries()) {
+      // Hide private room conferences from the global Calls tab list
+      if (confId.startsWith('room:')) {
+        const roomId = confId.slice(5);
+        const room = liveRooms.get(roomId);
+        if (room && room.isPrivate) continue;
+      }
+      const peers = Array.from(entry.peers.values());
+      if (peers.length === 0) continue;
+      list.push({
+        confId,
+        title: entry.title || confId,
+        callType: entry.callType || peers[0]?.callType || 'audio',
+        count: peers.length,
+        max: MAX_CONFERENCE_PEERS,
+        participants: peers.map((p) => p.displayName || p.username)
+      });
+    }
+    return list;
+  }
+
+  function broadcastActiveConferences() {
+    io.emit('conf:active_list', getActiveConferencesPayload());
   }
 
   function leaveConference(socket) {
     const confId = socket.data.confId;
     if (!confId) return;
-    const room = confRooms.get(confId);
-    if (room) {
-      room.delete(socket.id);
+    const entry = confRooms.get(confId);
+    if (entry) {
+      entry.peers.delete(socket.id);
       socket.to(`conf:${confId}`).emit('conf:peer-left', {
         socketId: socket.id,
         username: socket.user.username
       });
-      if (room.size === 0) {
+      if (entry.peers.size === 0) {
         confRooms.delete(confId);
       }
     }
@@ -106,6 +195,7 @@ function attachSocketHub(io, app) {
     if (confId.startsWith('room:')) {
       broadcastRoomList();
     }
+    broadcastActiveConferences();
   }
 
   app.set('io', io);
@@ -358,50 +448,136 @@ function attachSocketHub(io, app) {
       });
     });
 
-    // --- Event C3: Discord-Style Public Live Rooms ---
+    // --- Event C3: Public & Private Passkey-Protected Live Rooms + Admin Powers ---
     socket.on('room:list', () => {
-      socket.emit('room:list', getRoomListPayload());
+      socket.emit('room:list', getRoomListPayload(username, role));
     });
 
-    socket.on('room:create', ({ name, topic }) => {
+    socket.on('room:search', ({ query }) => {
+      const q = String(query || '').trim().toLowerCase();
+      if (!q) {
+        socket.emit('room:search_results', []);
+        return;
+      }
+      const matches = Array.from(liveRooms.values())
+        .filter((r) => r.name.includes(q) || r.topic.toLowerCase().includes(q))
+        .map((r) => serializeRoomSummary(r, username, role));
+      socket.emit('room:search_results', matches);
+    });
+
+    socket.on('room:create', ({ name, topic, isPrivate, passkey }) => {
       const slug = String(name || '')
         .trim()
         .toLowerCase()
         .replace(/[^a-z0-9-]+/g, '-')
         .replace(/^-+|-+$/g, '')
         .slice(0, 24);
-      if (!slug) return;
-
-      if (!liveRooms.has(slug)) {
-        liveRooms.set(slug, {
-          id: slug,
-          name: slug,
-          topic: String(topic || 'Public live chatroom').trim().slice(0, 100),
-          messages: []
-        });
+      if (!slug) {
+        socket.emit('room:error', { error: 'Please enter a valid room name.' });
+        return;
       }
+
+      if (liveRooms.has(slug)) {
+        socket.emit('room:error', { error: `Room #${slug} already exists.` });
+        return;
+      }
+
+      const privateFlag = Boolean(isPrivate);
+      const cleanKey = String(passkey || '').trim().slice(0, 40);
+      if (privateFlag && cleanKey.length < 3) {
+        socket.emit('room:error', {
+          error: 'Private rooms require a passkey of at least 3 characters.'
+        });
+        return;
+      }
+
+      const newRoom = {
+        id: slug,
+        name: slug,
+        topic: String(topic || (privateFlag ? 'Private passkey-protected room' : 'Public live chatroom'))
+          .trim()
+          .slice(0, 100),
+        isPrivate: privateFlag,
+        passkey: privateFlag ? cleanKey : '',
+        locked: false,
+        createdBy: username,
+        members: new Set([username]),
+        kicked: new Set(),
+        messages: []
+      };
+
+      liveRooms.set(slug, newRoom);
       broadcastRoomList();
-      socket.emit('room:created', { id: slug });
+      socket.emit('room:created', serializeRoomSummary(newRoom, username, role));
     });
 
-    socket.on('room:join', ({ roomId }) => {
+    socket.on('room:join', ({ roomId, passkey }) => {
       const room = liveRooms.get(String(roomId || '').trim().toLowerCase());
-      if (!room) return;
+      if (!room) {
+        socket.emit('room:error', { error: 'Room not found or has been deleted.' });
+        return;
+      }
+
+      const admin = isRoomAdmin(room, username, role);
+
+      if (!admin && room.kicked.has(username)) {
+        socket.emit('room:error', {
+          roomId: room.id,
+          error: `You were removed from #${room.name} by the room admin.`
+        });
+        return;
+      }
+
+      if (!admin && room.locked && !room.members.has(username)) {
+        socket.emit('room:error', {
+          roomId: room.id,
+          error: `#${room.name} is currently locked by the room admin.`
+        });
+        return;
+      }
+
+      if (room.isPrivate && !admin && !room.members.has(username)) {
+        const provided = String(passkey || '').trim();
+        if (!provided || provided !== room.passkey) {
+          socket.emit('room:passkey_error', {
+            roomId: room.id,
+            error: provided ? 'Incorrect room passkey.' : 'Passkey required to join this private room.'
+          });
+          return;
+        }
+      }
+
       if (socket.data.liveRoomId && socket.data.liveRoomId !== room.id) {
         socket.leave(`live:${socket.data.liveRoomId}`);
       }
+
+      room.members.add(username);
       socket.join(`live:${room.id}`);
       socket.data.liveRoomId = room.id;
+
+      socket.emit('room:joined', {
+        room: serializeRoomSummary(room, username, role),
+        messages: room.messages
+      });
       socket.emit('room:history', {
         roomId: room.id,
         messages: room.messages
       });
+
+      broadcastRoomMeta(room);
+      broadcastRoomList();
     });
 
     socket.on('room:message', ({ roomId, text, displayName }) => {
       const room = liveRooms.get(String(roomId || '').trim().toLowerCase());
       const cleanText = String(text || '').trim().slice(0, 1000);
       if (!room || !cleanText) return;
+
+      const admin = isRoomAdmin(room, username, role);
+      if (!admin && (room.kicked.has(username) || (room.isPrivate && !room.members.has(username)))) {
+        socket.emit('room:error', { roomId: room.id, error: 'You do not have access to this room.' });
+        return;
+      }
 
       const msg = {
         id: `rm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -417,20 +593,149 @@ function attachSocketHub(io, app) {
       io.to(`live:${room.id}`).emit('room:message', msg);
     });
 
+    // Room Admin: Kick member
+    socket.on('room:kick', ({ roomId, targetUsername }) => {
+      const room = liveRooms.get(String(roomId || '').trim().toLowerCase());
+      const target = String(targetUsername || '').trim().toLowerCase();
+      if (!room || !target) return;
+      if (!isRoomAdmin(room, username, role)) {
+        socket.emit('room:error', { error: 'Only the room admin can kick members.' });
+        return;
+      }
+      if (target === room.createdBy || target === username) return;
+
+      room.members.delete(target);
+      room.kicked.add(target);
+
+      const targetSids = onlineSockets.get(target);
+      if (targetSids) {
+        for (const sid of targetSids) {
+          const sock = io.sockets.sockets.get(sid);
+          if (sock) {
+            if (sock.data.liveRoomId === room.id) {
+              sock.leave(`live:${room.id}`);
+              sock.data.liveRoomId = null;
+            }
+            if (sock.data.confId === `room:${room.id}`) {
+              leaveConference(sock);
+            }
+            sock.emit('room:kicked', {
+              roomId: room.id,
+              message: `You were removed from #${room.name} by @${username}.`
+            });
+          }
+        }
+      }
+
+      const sysMsg = {
+        id: `rm-sys-${Date.now()}`,
+        roomId: room.id,
+        sender: 'system',
+        displayName: 'Room Admin',
+        text: `@${target} was removed from #${room.name} by @${username}.`,
+        createdAt: new Date().toISOString()
+      };
+      room.messages.push(sysMsg);
+      io.to(`live:${room.id}`).emit('room:message', sysMsg);
+
+      broadcastRoomMeta(room);
+      broadcastRoomList();
+    });
+
+    // Room Admin: Lock / Unlock Room
+    socket.on('room:toggle_lock', ({ roomId, locked }) => {
+      const room = liveRooms.get(String(roomId || '').trim().toLowerCase());
+      if (!room) return;
+      if (!isRoomAdmin(room, username, role)) {
+        socket.emit('room:error', { error: 'Only the room admin can lock or unlock this room.' });
+        return;
+      }
+      room.locked = Boolean(locked);
+      broadcastRoomMeta(room);
+      broadcastRoomList();
+    });
+
+    // Room Admin: Change Room Passkey / Privacy
+    socket.on('room:change_passkey', ({ roomId, isPrivate, passkey }) => {
+      const room = liveRooms.get(String(roomId || '').trim().toLowerCase());
+      if (!room) return;
+      if (!isRoomAdmin(room, username, role)) {
+        socket.emit('room:error', { error: 'Only the room admin can change the room passkey.' });
+        return;
+      }
+      const nextPrivate = Boolean(isPrivate);
+      const nextKey = String(passkey || '').trim().slice(0, 40);
+      if (nextPrivate && nextKey.length < 3) {
+        socket.emit('room:error', { error: 'Passkey must be at least 3 characters.' });
+        return;
+      }
+      room.isPrivate = nextPrivate;
+      room.passkey = nextPrivate ? nextKey : '';
+      broadcastRoomMeta(room);
+      broadcastRoomList();
+      socket.emit('room:notice', {
+        message: nextPrivate
+          ? `#${room.name} is now Private with updated passkey.`
+          : `#${room.name} is now Public.`
+      });
+    });
+
+    // Room Admin: Delete Room
+    socket.on('room:delete', ({ roomId }) => {
+      const room = liveRooms.get(String(roomId || '').trim().toLowerCase());
+      if (!room) return;
+      if (!isRoomAdmin(room, username, role)) {
+        socket.emit('room:error', { error: 'Only the room admin can delete this room.' });
+        return;
+      }
+      if (room.createdBy === 'system' && role !== 'admin') {
+        socket.emit('room:error', { error: 'Default public rooms can only be deleted by the platform admin.' });
+        return;
+      }
+
+      io.to(`live:${room.id}`).emit('room:deleted', {
+        roomId: room.id,
+        message: `Room #${room.name} was deleted by @${username}.`
+      });
+
+      const roomSockets = io.sockets.adapter.rooms.get(`live:${room.id}`);
+      if (roomSockets) {
+        for (const sid of roomSockets) {
+          const sock = io.sockets.sockets.get(sid);
+          if (sock) {
+            sock.leave(`live:${room.id}`);
+            if (sock.data.liveRoomId === room.id) sock.data.liveRoomId = null;
+          }
+        }
+      }
+
+      liveRooms.delete(room.id);
+      broadcastRoomList();
+      broadcastActiveConferences();
+    });
+
     // --- Event C4: 6-Person WebRTC Mesh Conference Calls ---
-    socket.on('conf:join', ({ confId, callType, displayName }) => {
+    socket.on('conf:list', () => {
+      socket.emit('conf:active_list', getActiveConferencesPayload());
+    });
+
+    socket.on('conf:join', ({ confId, callType, displayName, title }) => {
       const cleanId = String(confId || '').trim().toLowerCase();
       if (!cleanId) return;
 
-      // Leave any previous conference first
       if (socket.data.confId && socket.data.confId !== cleanId) {
         leaveConference(socket);
       }
 
       if (!confRooms.has(cleanId)) {
-        confRooms.set(cleanId, new Map());
+        confRooms.set(cleanId, {
+          title: String(title || cleanId).slice(0, 80),
+          callType: callType === 'video' ? 'video' : 'audio',
+          peers: new Map()
+        });
       }
-      const room = confRooms.get(cleanId);
+      const entry = confRooms.get(cleanId);
+      const room = entry.peers;
 
       if (!room.has(socket.id) && room.size >= MAX_CONFERENCE_PEERS) {
         socket.emit('conf:full', {
@@ -459,6 +764,7 @@ function attachSocketHub(io, app) {
       if (cleanId.startsWith('room:')) {
         broadcastRoomList();
       }
+      broadcastActiveConferences();
     });
 
     socket.on('conf:offer', ({ targetSocketId, offer, callType, displayName }) => {

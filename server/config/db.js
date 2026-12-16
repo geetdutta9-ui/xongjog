@@ -1,7 +1,7 @@
 /**
- * FILE: server/config/db.js
- * PURPOSE: Normalized PostgreSQL Schema + Query Layer (Neon/Railway Cloud Postgres)
- *          with automatic Local In-Memory fallback.
+- FILE: server/config/db.js
+- PURPOSE: Normalized PostgreSQL Schema + Query Layer (Neon/Railway Cloud Postgres)
+-          with automatic Local In-Memory fallback.
  */
 
 const { Pool } = require('pg');
@@ -46,6 +46,7 @@ async function initDB() {
         display_name VARCHAR(80) NOT NULL,
         email VARCHAR(120) UNIQUE,
         bio VARCHAR(160) DEFAULT 'Available on Xongjog E2EE',
+        avatar_data TEXT,
         password_hash TEXT NOT NULL,
         salt TEXT NOT NULL,
         role VARCHAR(20) NOT NULL DEFAULT 'user',
@@ -60,6 +61,7 @@ async function initDB() {
       );
 
       ALTER TABLE users ADD COLUMN IF NOT EXISTS email VARCHAR(120) UNIQUE;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_data TEXT;
 
       CREATE TABLE IF NOT EXISTS contacts (
         owner_username VARCHAR(40) NOT NULL,
@@ -218,6 +220,7 @@ async function createUser(data) {
       display_name: data.displayName || data.username,
       email: data.email || null,
       bio: 'Available on Xongjog E2EE',
+      avatar_data: null,
       password_hash: data.passwordHash,
       salt: data.salt,
       role: data.role || 'user',
@@ -272,6 +275,54 @@ async function findUserByEmail(email) {
   return rows[0] || null;
 }
 
+async function updateUserProfile(username, { displayName, bio, avatarData }) {
+  const cleanUser = String(username || '').trim().toLowerCase();
+  if (!cleanUser) return null;
+
+  if (!usePostgres) {
+    const u = mem.users.get(cleanUser);
+    if (!u) return null;
+    if (typeof displayName === 'string' && displayName.trim()) {
+      u.display_name = displayName.trim().slice(0, 80);
+    }
+    if (typeof bio === 'string') {
+      u.bio = bio.trim().slice(0, 160);
+    }
+    if (avatarData !== undefined) {
+      u.avatar_data = avatarData || null;
+    }
+    return {
+      id: u.id,
+      username: u.username,
+      display_name: u.display_name,
+      bio: u.bio,
+      avatar_data: u.avatar_data
+    };
+  }
+
+  const current = await findUser(cleanUser);
+  if (!current) return null;
+
+  const nextName =
+    typeof displayName === 'string' && displayName.trim()
+      ? displayName.trim().slice(0, 80)
+      : current.display_name;
+  const nextBio =
+    typeof bio === 'string' ? bio.trim().slice(0, 160) : current.bio;
+  const nextAvatar = avatarData !== undefined ? avatarData || null : current.avatar_data;
+
+  const { rows } = await pool.query(
+    `UPDATE users
+     SET display_name = $2,
+         bio = $3,
+         avatar_data = $4
+     WHERE username = $1
+     RETURNING id, username, display_name, bio, avatar_data`,
+    [cleanUser, nextName, nextBio, nextAvatar]
+  );
+  return rows[0] || null;
+}
+
 async function resetUserPasswordAndVault(username, data) {
   if (!usePostgres) {
     const u = mem.users.get(username);
@@ -323,7 +374,7 @@ async function searchUsers(query, excludeUsername) {
       .map(sanitizePublicUser);
   }
   const { rows } = await pool.query(
-    `SELECT id, username, display_name, bio, rsa_enc_pub, rsa_sign_pub, last_seen
+    `SELECT id, username, display_name, bio, avatar_data, rsa_enc_pub, rsa_sign_pub, last_seen
      FROM users
      WHERE role != 'admin' AND username != $1 AND is_banned = FALSE
        AND ($2 = '' OR LOWER(username) LIKE $3 OR LOWER(display_name) LIKE $3)
@@ -338,7 +389,8 @@ function sanitizePublicUser(u) {
     id: u.id,
     username: u.username,
     displayName: u.display_name,
-    bio: u.bio,
+    bio: u.bio || '',
+    avatarData: u.avatar_data || null,
     rsaEncPub: u.rsa_enc_pub,
     rsaSignPub: u.rsa_sign_pub,
     lastSeen: u.last_seen
@@ -420,7 +472,7 @@ async function getContacts(owner) {
       .map(sanitizePublicUser);
   }
   const { rows } = await pool.query(
-    `SELECT u.id, u.username, u.display_name, u.bio, u.rsa_enc_pub, u.rsa_sign_pub, u.last_seen
+    `SELECT u.id, u.username, u.display_name, u.bio, u.avatar_data, u.rsa_enc_pub, u.rsa_sign_pub, u.last_seen
      FROM contacts c
      JOIN users u ON u.username = c.contact_username
      WHERE c.owner_username = $1 AND u.is_banned = FALSE
@@ -1275,6 +1327,7 @@ module.exports = {
   createUser,
   findUser,
   findUserByEmail,
+  updateUserProfile,
   resetUserPasswordAndVault,
   searchUsers,
   touchLastSeen,
