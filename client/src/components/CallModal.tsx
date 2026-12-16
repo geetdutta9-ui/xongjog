@@ -8,15 +8,12 @@ import {
   Phone,
   PhoneOff,
   PhoneIncoming,
-  Hand,
   Volume2,
   VolumeX,
   Subtitles,
   ShieldCheck,
   Send,
-  Sparkles,
-  Accessibility,
-  Loader2
+  Accessibility
 } from 'lucide-react';
 
 export interface CallPeer {
@@ -33,19 +30,6 @@ export interface CallModalProps {
   direction: 'outgoing' | 'incoming';
   incomingOffer?: RTCSessionDescriptionInit | null;
   onClose: () => void;
-}
-
-interface Landmark {
-  x: number;
-  y: number;
-  z: number;
-}
-
-interface HandLandmarkerLike {
-  detectForVideo: (video: HTMLVideoElement, timestampMs: number) => {
-    landmarks?: Landmark[][];
-  };
-  close: () => void;
 }
 
 interface SpeechRecognitionEventLike {
@@ -73,7 +57,7 @@ interface CaptionEntry {
   id: string;
   sender: string;
   text: string;
-  mode: 'sign' | 'voice' | 'text';
+  mode: 'voice' | 'text';
   time: string;
 }
 
@@ -84,7 +68,7 @@ const ICE_CONFIG: RTCConfiguration = {
   ]
 };
 
-const QUICK_SIGNS = [
+const QUICK_PHRASES = [
   'Hello!',
   'Yes',
   'No',
@@ -92,31 +76,6 @@ const QUICK_SIGNS = [
   'Thank you',
   'Can you repeat that?'
 ];
-
-function classifyHandGesture(lm: Landmark[]): string | null {
-  if (lm.length < 21) return null;
-
-  const isExtended = (tip: number, pip: number) => lm[tip].y < lm[pip].y - 0.025;
-  const thumbUp = lm[4].y < lm[3].y - 0.03 && lm[4].y < lm[5].y;
-  const thumbDown = lm[4].y > lm[3].y + 0.03 && lm[4].y > lm[17].y;
-  const thumbOut = Math.abs(lm[4].x - lm[2].x) > 0.05;
-
-  const indexUp = isExtended(8, 6);
-  const middleUp = isExtended(12, 10);
-  const ringUp = isExtended(16, 14);
-  const pinkyUp = isExtended(20, 18);
-
-  if (indexUp && middleUp && ringUp && pinkyUp && thumbOut) return 'Hello!';
-  if (thumbUp && !indexUp && !middleUp && !ringUp && !pinkyUp) return 'Yes';
-  if (thumbDown && !indexUp && !middleUp && !ringUp && !pinkyUp) return 'No';
-  if (indexUp && middleUp && !ringUp && !pinkyUp) return 'Please wait a moment';
-  if (thumbOut && indexUp && !middleUp && !ringUp && pinkyUp) return 'Thank you';
-  if (indexUp && !middleUp && !ringUp && !pinkyUp) return 'I have a question';
-  if (indexUp && middleUp && ringUp && !pinkyUp) return 'I need help';
-  if (!thumbUp && !thumbDown && !indexUp && !middleUp && !ringUp && !pinkyUp) return 'Stop';
-
-  return null;
-}
 
 export default function CallModal({
   socket,
@@ -130,21 +89,12 @@ export default function CallModal({
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
-  const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const dcRef = useRef<RTCDataChannel | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
-  const landmarkerRef = useRef<HandLandmarkerLike | null>(null);
-  const rafRef = useRef<number | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
-
-  const gestureHoldRef = useRef<{ label: string; frames: number; lastSpokenAt: number }>({
-    label: '',
-    frames: 0,
-    lastSpokenAt: 0
-  });
 
   const isVideoMode = callType === 'video';
   const targetPeerId = (peer.username || peer.id).trim().toLowerCase();
@@ -155,9 +105,6 @@ export default function CallModal({
   const [micOn, setMicOn] = useState(true);
   const [camOn, setCamOn] = useState(isVideoMode);
   const [hasRemoteVideo, setHasRemoteVideo] = useState(false);
-  const [signToVoiceOn, setSignToVoiceOn] = useState(false);
-  const [signEngineLoading, setSignEngineLoading] = useState(false);
-  const [liveGesture, setLiveGesture] = useState<string>('');
   const [captionsOn, setCaptionsOn] = useState(true);
   const [ttsOn, setTtsOn] = useState(true);
   const [highContrast, setHighContrast] = useState(false);
@@ -177,7 +124,7 @@ export default function CallModal({
     [ttsOn]
   );
 
-  const addCaption = useCallback((sender: string, text: string, mode: 'sign' | 'voice' | 'text') => {
+  const addCaption = useCallback((sender: string, text: string, mode: 'voice' | 'text') => {
     setCaptions((prev) => [
       ...prev.slice(-4),
       {
@@ -191,7 +138,7 @@ export default function CallModal({
   }, []);
 
   const broadcastAssistivePhrase = useCallback(
-    (text: string, mode: 'sign' | 'voice' | 'text') => {
+    (text: string, mode: 'voice' | 'text') => {
       const clean = text.trim();
       if (!clean) return;
 
@@ -213,25 +160,7 @@ export default function CallModal({
     [addCaption, currentUser.displayName, currentUser.username, socket, targetPeerId]
   );
 
-  const stopMediaPipe = useCallback(() => {
-    if (rafRef.current) {
-      cancelAnimationFrame(rafRef.current);
-      rafRef.current = null;
-    }
-    const canvas = overlayCanvasRef.current;
-    if (canvas) {
-      const ctx = canvas.getContext('2d');
-      ctx?.clearRect(0, 0, canvas.width, canvas.height);
-    }
-    setLiveGesture('');
-  }, []);
-
   const cleanupAll = useCallback(() => {
-    stopMediaPipe();
-    if (landmarkerRef.current) {
-      landmarkerRef.current.close();
-      landmarkerRef.current = null;
-    }
     if (recognitionRef.current) {
       try {
         recognitionRef.current.stop();
@@ -255,7 +184,7 @@ export default function CallModal({
       localStreamRef.current.getTracks().forEach((track) => track.stop());
       localStreamRef.current = null;
     }
-  }, [stopMediaPipe]);
+  }, []);
 
   const handleEndCall = useCallback(() => {
     socket.emit('call:end', { to: targetPeerId });
@@ -271,8 +200,9 @@ export default function CallModal({
         try {
           const msg = JSON.parse(event.data);
           if (msg.type === 'assistive-caption' && msg.text) {
-            addCaption(msg.sender || peer.displayName, msg.text, msg.mode || 'sign');
-            if (msg.mode === 'sign' || msg.mode === 'text') {
+            const mode = msg.mode === 'voice' ? 'voice' : 'text';
+            addCaption(msg.sender || peer.displayName, msg.text, mode);
+            if (mode === 'text') {
               speakAloud(msg.text);
             }
           }
@@ -363,22 +293,18 @@ export default function CallModal({
           });
         }
       } catch (err: unknown) {
-        setError(
-          err instanceof Error ? err.message : 'Unable to access camera or microphone.'
-        );
+        setError(err instanceof Error ? err.message : 'Unable to access camera or microphone.');
       }
     },
     [callType, currentUser, incomingOffer, isVideoMode, socket, targetPeerId, wireDataChannel]
   );
 
-  // Attach local stream whenever video stage mounts
   useEffect(() => {
     if (isVideoMode && callState !== 'ringing' && localVideoRef.current && localStreamRef.current) {
       localVideoRef.current.srcObject = localStreamRef.current;
     }
   }, [isVideoMode, callState]);
 
-  // 1. Outgoing call starts immediately; bind WebRTC signaling listeners
   useEffect(() => {
     if (direction === 'outgoing') {
       startPeerConnection(false);
@@ -409,9 +335,10 @@ export default function CallModal({
       }
     };
 
-    const onRemoteCaption = (msg: { sender: string; text: string; mode: 'sign' | 'voice' | 'text' }) => {
-      addCaption(msg.sender || peer.displayName, msg.text, msg.mode || 'sign');
-      if (msg.mode === 'sign' || msg.mode === 'text') {
+    const onRemoteCaption = (msg: { sender: string; text: string; mode?: string }) => {
+      const mode = msg.mode === 'voice' ? 'voice' : 'text';
+      addCaption(msg.sender || peer.displayName, msg.text, mode);
+      if (mode === 'text') {
         speakAloud(msg.text);
       }
     };
@@ -444,122 +371,7 @@ export default function CallModal({
     startPeerConnection
   ]);
 
-  // 2. On-Device MediaPipe HandLandmarker Sign-to-Voice Loop (Video calls only)
-  useEffect(() => {
-    if (!isVideoMode || !signToVoiceOn || !camOn || callState !== 'connected') {
-      stopMediaPipe();
-      return;
-    }
-
-    let cancelled = false;
-
-    const startSignEngine = async () => {
-      try {
-        if (!landmarkerRef.current) {
-          setSignEngineLoading(true);
-          const visionUrl =
-            'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs';
-          const vision = await import(/* @vite-ignore */ visionUrl);
-          const fileset = await vision.FilesetResolver.forVisionTasks(
-            'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm'
-          );
-          const landmarker: HandLandmarkerLike = await vision.HandLandmarker.createFromOptions(
-            fileset,
-            {
-              baseOptions: {
-                modelAssetPath:
-                  'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
-                delegate: 'GPU'
-              },
-              runningMode: 'VIDEO',
-              numHands: 1
-            }
-          );
-
-          if (cancelled) {
-            landmarker.close();
-            return;
-          }
-          landmarkerRef.current = landmarker;
-          setSignEngineLoading(false);
-        }
-
-        let lastVideoTime = -1;
-
-        const detectFrame = () => {
-          if (cancelled) return;
-          const video = localVideoRef.current;
-          const canvas = overlayCanvasRef.current;
-          const landmarker = landmarkerRef.current;
-
-          if (video && canvas && landmarker && video.readyState >= 2) {
-            if (video.currentTime !== lastVideoTime) {
-              lastVideoTime = video.currentTime;
-              canvas.width = video.videoWidth || 320;
-              canvas.height = video.videoHeight || 240;
-
-              const ctx = canvas.getContext('2d');
-              const result = landmarker.detectForVideo(video, performance.now());
-
-              if (ctx) {
-                ctx.clearRect(0, 0, canvas.width, canvas.height);
-              }
-
-              const hand = result.landmarks?.[0];
-              if (hand && ctx) {
-                ctx.fillStyle = '#38bdf8';
-                for (const pt of hand) {
-                  ctx.beginPath();
-                  ctx.arc(pt.x * canvas.width, pt.y * canvas.height, 3.5, 0, Math.PI * 2);
-                  ctx.fill();
-                }
-
-                const detected = classifyHandGesture(hand);
-                if (detected) {
-                  setLiveGesture(detected);
-                  const tracker = gestureHoldRef.current;
-                  if (tracker.label === detected) {
-                    tracker.frames += 1;
-                  } else {
-                    tracker.label = detected;
-                    tracker.frames = 1;
-                  }
-
-                  const now = Date.now();
-                  if (tracker.frames >= 12 && now - tracker.lastSpokenAt > 2500) {
-                    tracker.lastSpokenAt = now;
-                    tracker.frames = 0;
-                    broadcastAssistivePhrase(detected, 'sign');
-                  }
-                } else {
-                  setLiveGesture('');
-                  gestureHoldRef.current.frames = 0;
-                }
-              } else {
-                setLiveGesture('');
-              }
-            }
-          }
-
-          rafRef.current = requestAnimationFrame(detectFrame);
-        };
-
-        rafRef.current = requestAnimationFrame(detectFrame);
-      } catch {
-        setSignEngineLoading(false);
-        setError('MediaPipe model could not load offline. Use Quick Signs or Type-to-Voice below.');
-      }
-    };
-
-    startSignEngine();
-
-    return () => {
-      cancelled = true;
-      stopMediaPipe();
-    };
-  }, [broadcastAssistivePhrase, callState, camOn, isVideoMode, signToVoiceOn, stopMediaPipe]);
-
-  // 3. Voice-to-Text Live Captions (Web Speech API)
+  // Voice-to-Text Live Captions (Web Speech API)
   useEffect(() => {
     if (!captionsOn || !micOn || callState !== 'connected') {
       if (recognitionRef.current) {
@@ -597,9 +409,7 @@ export default function CallModal({
       }
     };
 
-    recognition.onerror = () => {
-      // Keep call stable if browser speech service pauses
-    };
+    recognition.onerror = () => {};
 
     try {
       recognition.start();
@@ -649,7 +459,6 @@ export default function CallModal({
         highContrast ? 'bg-black text-yellow-300' : 'bg-[#070b14] text-slate-100'
       }`}
     >
-      {/* Hidden audio sink so voice calls always play remote audio cleanly */}
       <audio ref={remoteAudioRef} autoPlay playsInline />
 
       {/* Top Bar */}
@@ -674,27 +483,19 @@ export default function CallModal({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
-          {isVideoMode && signToVoiceOn && (
-            <span className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-xs font-semibold">
-              <Sparkles className="w-3.5 h-3.5" />
-              {signEngineLoading ? 'Loading MediaPipe...' : 'Sign-to-Voice ON'}
-            </span>
-          )}
-          <button
-            type="button"
-            onClick={() => setHighContrast((prev) => !prev)}
-            aria-pressed={highContrast}
-            title="Toggle High-Contrast Captions"
-            className={`p-2 rounded-lg border text-xs font-semibold cursor-pointer transition ${
-              highContrast
-                ? 'bg-yellow-400 text-black border-yellow-400'
-                : 'bg-slate-900 border-slate-700 text-slate-300 hover:text-white'
-            }`}
-          >
-            <Accessibility className="w-4 h-4" />
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={() => setHighContrast((prev) => !prev)}
+          aria-pressed={highContrast}
+          title="Toggle High-Contrast Captions"
+          className={`p-2 rounded-lg border text-xs font-semibold cursor-pointer transition ${
+            highContrast
+              ? 'bg-yellow-400 text-black border-yellow-400'
+              : 'bg-slate-900 border-slate-700 text-slate-300 hover:text-white'
+          }`}
+        >
+          <Accessibility className="w-4 h-4" />
+        </button>
       </header>
 
       {/* Main Call Stage */}
@@ -757,20 +558,9 @@ export default function CallModal({
                 playsInline
                 className="w-full h-full object-cover scale-x-[-1]"
               />
-              <canvas
-                ref={overlayCanvasRef}
-                className="absolute inset-0 w-full h-full pointer-events-none scale-x-[-1]"
-              />
-              {signToVoiceOn && (
-                <div className="absolute bottom-1.5 left-1.5 right-1.5 px-2 py-0.5 rounded bg-black/75 text-[10px] font-mono text-sky-300 flex items-center justify-between">
-                  <span>{signEngineLoading ? 'Loading AI...' : 'Hand AI Active'}</span>
-                  {liveGesture && <span className="text-emerald-300 font-bold">{liveGesture}</span>}
-                </div>
-              )}
             </div>
           </>
         ) : (
-          /* Dedicated Voice-Only Stage (No camera preview) */
           <div className="flex flex-col items-center justify-center text-center p-8">
             <div className="w-28 h-28 rounded-full bg-gradient-to-br from-emerald-500 to-teal-700 flex items-center justify-center text-4xl font-bold text-white shadow-2xl ring-4 ring-emerald-500/20 mb-4">
               {peerInitial}
@@ -813,36 +603,34 @@ export default function CallModal({
         )}
       </div>
 
-      {/* Quick Sign Chips & Type-to-Voice Assistive Input */}
+      {/* Type-to-Voice & Quick Phrases Bar (Works in both Voice & Video calls) */}
       {callState === 'connected' && (
         <div className="px-4 py-2.5 bg-[#0f1626] border-t border-slate-800 space-y-2">
-          {isVideoMode && (
-            <div className="flex items-center gap-2 overflow-x-auto pb-0.5">
-              {QUICK_SIGNS.map((phrase) => (
-                <button
-                  key={phrase}
-                  type="button"
-                  onClick={() => broadcastAssistivePhrase(phrase, 'sign')}
-                  className="shrink-0 px-3 py-1 rounded-full bg-[#070b14] hover:bg-slate-800 border border-slate-700 text-xs text-slate-200 cursor-pointer transition"
-                >
-                  {phrase}
-                </button>
-              ))}
-            </div>
-          )}
+          <div className="flex items-center gap-2 overflow-x-auto pb-0.5">
+            {QUICK_PHRASES.map((phrase) => (
+              <button
+                key={phrase}
+                type="button"
+                onClick={() => broadcastAssistivePhrase(phrase, 'text')}
+                className="shrink-0 px-3 py-1 rounded-full bg-[#070b14] hover:bg-slate-800 border border-slate-700 text-xs text-slate-200 cursor-pointer transition"
+              >
+                {phrase}
+              </button>
+            ))}
+          </div>
 
           <form onSubmit={handleManualSubmit} className="flex items-center gap-2">
             <input
               type="text"
               value={manualText}
               onChange={(e) => setManualText(e.target.value)}
-              placeholder="Type a message to caption & speak aloud to peer..."
+              placeholder="Type a message to speak aloud to your peer..."
               aria-label="Type a message to speak aloud"
               className="flex-1 px-3.5 py-2 rounded-xl bg-[#070b14] border border-slate-700/80 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-sky-400"
             />
             <button
               type="submit"
-              className="px-4 py-2 rounded-xl bg-gradient-to-r from-sky-500 to-indigo-600 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+              className="px-4 py-2 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-600 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
             >
               <Send className="w-3.5 h-3.5" /> Speak
             </button>
@@ -864,37 +652,16 @@ export default function CallModal({
         </button>
 
         {isVideoMode && (
-          <>
-            <button
-              type="button"
-              onClick={toggleCam}
-              aria-label={camOn ? 'Turn off camera' : 'Turn on camera'}
-              className={`p-3 rounded-full cursor-pointer transition ${
-                camOn ? 'bg-slate-800 hover:bg-slate-700' : 'bg-red-600 hover:bg-red-500'
-              }`}
-            >
-              {camOn ? <Video className="w-5 h-5" /> : <VideoOff className="w-5 h-5" />}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setSignToVoiceOn((prev) => !prev)}
-              disabled={!camOn}
-              aria-pressed={signToVoiceOn}
-              className={`px-4 py-2.5 rounded-full text-xs sm:text-sm font-semibold flex items-center gap-2 cursor-pointer transition disabled:opacity-40 ${
-                signToVoiceOn
-                  ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
-                  : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
-              }`}
-            >
-              {signEngineLoading ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <Hand className="w-4 h-4" />
-              )}
-              Sign-to-Voice
-            </button>
-          </>
+          <button
+            type="button"
+            onClick={toggleCam}
+            aria-label={camOn ? 'Turn off camera' : 'Turn on camera'}
+            className={`p-3 rounded-full cursor-pointer transition ${
+              camOn ? 'bg-slate-800 hover:bg-slate-700' : 'bg-red-600 hover:bg-red-500'
+            }`}
+          >
+            {camOn ? <Video className="w-5 h-5" /> : <VideoOff className="w-5 h-5" />}
+          </button>
         )}
 
         <button
@@ -914,7 +681,7 @@ export default function CallModal({
         <button
           type="button"
           onClick={() => setTtsOn((prev) => !prev)}
-          aria-label={ttsOn ? 'Mute spoken audio for incoming signs' : 'Unmute spoken audio'}
+          aria-label={ttsOn ? 'Mute spoken text audio' : 'Unmute spoken text audio'}
           className={`p-3 rounded-full cursor-pointer transition ${
             ttsOn ? 'bg-slate-800 hover:bg-slate-700' : 'bg-amber-600 hover:bg-amber-500'
           }`}
