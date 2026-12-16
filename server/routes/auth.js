@@ -1,7 +1,7 @@
 /**
- * FILE: server/routes/auth.js
- * PURPOSE: Xongjog Registration, Login, Live OTP Verification & Forgot Password —
- *          Brevo SMTP Free-Tier Delivery, PBKDF2 Password Hashing & Zero-Knowledge Vault.
+- FILE: server/routes/auth.js
+- PURPOSE: Xongjog Registration, Login, Live OTP Verification & Forgot Password —
+-          Brevo HTTPS API (Render-safe) + SMTP Fallback, PBKDF2 Password Hashing & Zero-Knowledge Vault.
  */
 
 const express = require('express');
@@ -33,7 +33,6 @@ function createMailer() {
 
   if (!user || !pass || !fromEmail) return null;
 
-  // Dedicated Transactional SMTP (Brevo Free Tier: smtp-relay.brevo.com)
   if (host) {
     return {
       fromEmail,
@@ -46,7 +45,6 @@ function createMailer() {
     };
   }
 
-  // Fallback service mode if SMTP_HOST is omitted
   return {
     fromEmail,
     transporter: nodemailer.createTransport({
@@ -54,6 +52,49 @@ function createMailer() {
       auth: { user, pass }
     })
   };
+}
+
+// Sends email via Brevo HTTPS API (port 443 — works on Render Free & Local),
+// with automatic fallback to SMTP if BREVO_API_KEY is not set.
+async function sendEmail({ to, subject, html }) {
+  const brevoApiKey = (process.env.BREVO_API_KEY || '').trim();
+  const fromEmail = (process.env.SMTP_FROM_EMAIL || process.env.SMTP_EMAIL || 'duttageetartha7@gmail.com').trim();
+
+  if (brevoApiKey) {
+    const response = await fetch('https://api.brevo.com/v3/smtp/email', {
+      method: 'POST',
+      headers: {
+        accept: 'application/json',
+        'api-key': brevoApiKey,
+        'content-type': 'application/json'
+      },
+      body: JSON.stringify({
+        sender: { name: 'Xongjog Security', email: fromEmail },
+        to: [{ email: to }],
+        subject,
+        htmlContent: html
+      })
+    });
+
+    if (!response.ok) {
+      const errText = await response.text();
+      throw new Error(`Brevo API error (${response.status}): ${errText}`);
+    }
+    return 'brevo-api';
+  }
+
+  const mailer = createMailer();
+  if (mailer) {
+    await mailer.transporter.sendMail({
+      from: `"Xongjog Security" <${mailer.fromEmail}>`,
+      to,
+      subject,
+      html
+    });
+    return 'smtp';
+  }
+
+  return null;
 }
 
 function maskEmail(email) {
@@ -84,24 +125,23 @@ router.post('/send-otp', async (req, res) => {
       expiresAt: Date.now() + 5 * 60 * 1000
     });
 
-    const mailer = createMailer();
-    if (mailer) {
-      await mailer.transporter.sendMail({
-        from: `"Xongjog Security" <${mailer.fromEmail}>`,
-        to: cleanEmail,
-        subject: `${code} is your Xongjog verification code`,
-        html: `
-          <div style="font-family:system-ui,sans-serif;max-width:440px;margin:0 auto;padding:24px;background:#0b0c10;color:#f4f4f5;border-radius:16px;border:1px solid #27272a;">
-            <h2 style="margin:0 0 8px;color:#ffffff;">Xongjog • সংযোগ</h2>
-            <p style="margin:0 0 20px;color:#a1a1aa;font-size:14px;">Use this 6-digit code to verify your email and activate your encrypted vault:</p>
-            <div style="font-size:32px;font-weight:800;letter-spacing:8px;text-align:center;padding:16px;background:#18181b;border-radius:12px;color:#38bdf8;">${code}</div>
-            <p style="margin:18px 0 0;color:#71717a;font-size:12px;">This code expires in 5 minutes. If you didn't request this, you can safely ignore this email.</p>
-          </div>
-        `
-      });
+    const delivery = await sendEmail({
+      to: cleanEmail,
+      subject: `${code} is your Xongjog verification code`,
+      html: `
+        <div style="font-family:system-ui,sans-serif;max-width:440px;margin:0 auto;padding:24px;background:#0b0c10;color:#f4f4f5;border-radius:16px;border:1px solid #27272a;">
+          <h2 style="margin:0 0 8px;color:#ffffff;">Xongjog • সংযোগ</h2>
+          <p style="margin:0 0 20px;color:#a1a1aa;font-size:14px;">Use this 6-digit code to verify your email and activate your encrypted vault:</p>
+          <div style="font-size:32px;font-weight:800;letter-spacing:8px;text-align:center;padding:16px;background:#18181b;border-radius:12px;color:#38bdf8;">${code}</div>
+          <p style="margin:18px 0 0;color:#71717a;font-size:12px;">This code expires in 5 minutes. If you didn't request this, you can safely ignore this email.</p>
+        </div>
+      `
+    });
+
+    if (delivery) {
       return res.json({
         ok: true,
-        delivery: 'brevo',
+        delivery,
         message: `Verification code sent to ${cleanEmail}.`
       });
     }
@@ -120,7 +160,7 @@ router.post('/send-otp', async (req, res) => {
   }
 });
 
-// --- SECTION 2: Live 6-Digit OTP Check (For Instant "Verified" / "Wrong OTP" UI Feedback) ---
+// --- SECTION 2: Live 6-Digit OTP Check ---
 router.post('/verify-otp', (req, res) => {
   const purpose = req.body.purpose === 'reset' ? 'reset' : 'register';
   const cleanEmail = (req.body.email || '').trim().toLowerCase();
@@ -282,21 +322,20 @@ router.post('/forgot-password/send-otp', async (req, res) => {
       expiresAt: Date.now() + 5 * 60 * 1000
     });
 
-    const mailer = createMailer();
-    if (mailer) {
-      await mailer.transporter.sendMail({
-        from: `"Xongjog Security" <${mailer.fromEmail}>`,
-        to: targetEmail,
-        subject: `${code} is your Xongjog password reset code`,
-        html: `
-          <div style="font-family:system-ui,sans-serif;max-width:440px;margin:0 auto;padding:24px;background:#0b0c10;color:#f4f4f5;border-radius:16px;border:1px solid #27272a;">
-            <h2 style="margin:0 0 8px;color:#ffffff;">Xongjog • Password Reset</h2>
-            <p style="margin:0 0 20px;color:#a1a1aa;font-size:14px;">Enter this 6-digit code to reset the password for <strong style="color:#ffffff;">@${user.username}</strong>:</p>
-            <div style="font-size:32px;font-weight:800;letter-spacing:8px;text-align:center;padding:16px;background:#18181b;border-radius:12px;color:#38bdf8;">${code}</div>
-            <p style="margin:18px 0 0;color:#71717a;font-size:12px;">This code expires in 5 minutes. If you didn't request a password reset, ignore this email.</p>
-          </div>
-        `
-      });
+    const delivery = await sendEmail({
+      to: targetEmail,
+      subject: `${code} is your Xongjog password reset code`,
+      html: `
+        <div style="font-family:system-ui,sans-serif;max-width:440px;margin:0 auto;padding:24px;background:#0b0c10;color:#f4f4f5;border-radius:16px;border:1px solid #27272a;">
+          <h2 style="margin:0 0 8px;color:#ffffff;">Xongjog • Password Reset</h2>
+          <p style="margin:0 0 20px;color:#a1a1aa;font-size:14px;">Enter this 6-digit code to reset the password for <strong style="color:#ffffff;">@${user.username}</strong>:</p>
+          <div style="font-size:32px;font-weight:800;letter-spacing:8px;text-align:center;padding:16px;background:#18181b;border-radius:12px;color:#38bdf8;">${code}</div>
+          <p style="margin:18px 0 0;color:#71717a;font-size:12px;">This code expires in 5 minutes. If you didn't request a password reset, ignore this email.</p>
+        </div>
+      `
+    });
+
+    if (delivery) {
       return res.json({
         ok: true,
         resolvedEmail: targetEmail,
@@ -401,12 +440,34 @@ router.post('/forgot-password/reset', async (req, res) => {
   }
 });
 
-// --- SECTION 6: Login (by Xongjog ID or Email) & Return Encrypted Vault ---
+// --- SECTION 6: Login (Admin Env Check + Xongjog ID or Email) ---
 router.post('/login', async (req, res) => {
   try {
     const rawIdentifier = (req.body.username || '').trim().toLowerCase().replace(/^@/, '');
     const password = req.body.password || '';
 
+    // 1. Direct Environment-Variable Admin Login
+    const envAdminUser = (process.env.ADMIN_USERNAME || 'admin').trim().toLowerCase();
+    const envAdminPass = (process.env.ADMIN_PASSWORD || '').trim();
+    if (envAdminPass && rawIdentifier === envAdminUser && password === envAdminPass) {
+      const token = signToken({
+        username: envAdminUser,
+        displayName: 'Security Admin',
+        role: 'admin'
+      });
+      return res.json({
+        token,
+        user: {
+          username: envAdminUser,
+          displayName: 'Security Admin',
+          email: null,
+          bio: 'Xongjog SOC Administrator',
+          role: 'admin'
+        }
+      });
+    }
+
+    // 2. Standard User Login from PostgreSQL
     let user = await db.findUser(rawIdentifier);
     if (!user && rawIdentifier.includes('@') && typeof db.findUserByEmail === 'function') {
       user = await db.findUserByEmail(rawIdentifier);
@@ -452,6 +513,15 @@ router.post('/login', async (req, res) => {
 
 // --- SECTION 7: Fetch Current Authenticated Profile ---
 router.get('/me', requireAuth, async (req, res) => {
+  if (req.user.role === 'admin') {
+    return res.json({
+      username: req.user.username,
+      displayName: req.user.displayName || 'Security Admin',
+      email: null,
+      role: 'admin'
+    });
+  }
+
   const user = await db.findUser(req.user.username);
   if (!user || user.is_banned) return res.status(401).json({ error: 'Account unavailable.' });
   res.json({
