@@ -17,16 +17,33 @@ import {
   Headphones,
   Sticker,
   RefreshCw,
-  Upload
+  Upload,
+  Reply,
+  Clock
 } from 'lucide-react';
 import type { ContactUser } from '../types';
+
+export interface ReplyTargetInfo {
+  packetId: string;
+  sender: string;
+  preview: string;
+}
+
+export interface EphemeralMediaOptions {
+  viewOnce: boolean;
+  viewDurationSec: number;
+  caption?: string;
+  asDocument?: boolean;
+}
 
 interface ChatComposerProps {
   draft: string;
   onDraftChange: (val: string) => void;
   onSendText: (text: string) => void;
-  onSendFile: (file: File) => void;
+  onSendFile: (file: File, options?: EphemeralMediaOptions) => void;
   onSendLargeP2P: (file: File) => void;
+  replyTo?: ReplyTargetInfo | null;
+  onClearReply?: () => void;
   contacts: ContactUser[];
   sending: boolean;
   isDirectChat: boolean;
@@ -77,6 +94,8 @@ export default function ChatComposer({
   onSendText,
   onSendFile,
   onSendLargeP2P,
+  replyTo,
+  onClearReply,
   contacts,
   sending,
   isDirectChat,
@@ -84,14 +103,12 @@ export default function ChatComposer({
 }: ChatComposerProps) {
   const isDark = useSyncedDarkTheme();
 
-  // Separate file inputs for Document, Photos & Videos, Audio, Sticker, and P2P
   const docInputRef = useRef<HTMLInputElement | null>(null);
   const mediaInputRef = useRef<HTMLInputElement | null>(null);
   const audioInputRef = useRef<HTMLInputElement | null>(null);
   const stickerInputRef = useRef<HTMLInputElement | null>(null);
   const p2pInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Voice recording refs
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
 
@@ -100,6 +117,16 @@ export default function ChatComposer({
   const cameraStreamRef = useRef<MediaStream | null>(null);
   const [capturedPhotoUrl, setCapturedPhotoUrl] = useState<string | null>(null);
   const [cameraError, setCameraError] = useState('');
+
+  // Staged Media Preview Modal (for Pasted Screenshots, Photos, Videos & Audio + View-Once 1x Toggle)
+  const [stagedMedia, setStagedMedia] = useState<{
+    file: File;
+    previewUrl: string;
+    kind: 'image' | 'video' | 'audio';
+  } | null>(null);
+  const [stagedCaption, setStagedCaption] = useState('');
+  const [viewOnceEnabled, setViewOnceEnabled] = useState(false);
+  const [viewDurationSec, setViewDurationSec] = useState<number>(10);
 
   // Custom Sticker preview state
   const [stickerPreviewUrl, setStickerPreviewUrl] = useState<string | null>(null);
@@ -193,6 +220,48 @@ export default function ChatComposer({
     );
   }
 
+  const stageMediaFile = (file: File, defaultViewOnce = false) => {
+    if (file.size > MAX_INLINE_FILE_BYTES) {
+      onSendLargeP2P(file);
+      return;
+    }
+    const kind: 'image' | 'video' | 'audio' = file.type.startsWith('video/')
+      ? 'video'
+      : file.type.startsWith('audio/')
+      ? 'audio'
+      : 'image';
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setStagedMedia({ file, previewUrl: reader.result, kind });
+        setStagedCaption('');
+        setViewOnceEnabled(defaultViewOnce);
+        setViewDurationSec(kind === 'image' ? 10 : 0);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  // Clipboard Screenshot / Image Paste Handler (Ctrl+V)
+  const handlePaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (const item of Array.from(items)) {
+      if (item.type.startsWith('image/')) {
+        e.preventDefault();
+        const blob = item.getAsFile();
+        if (!blob) return;
+        const ext = item.type.split('/')[1] || 'png';
+        const screenshotFile = new File([blob], `screenshot-${Date.now()}.${ext}`, {
+          type: item.type
+        });
+        stageMediaFile(screenshotFile, false);
+        return;
+      }
+    }
+  };
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = draft.trim();
@@ -202,15 +271,26 @@ export default function ChatComposer({
     setShowRichMenu(false);
   };
 
-  const handleFilePicked = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleDocPicked = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
     if (file.size > MAX_INLINE_FILE_BYTES) {
       onSendLargeP2P(file);
     } else {
-      onSendFile(file);
+      onSendFile(file, {
+        viewOnce: false,
+        viewDurationSec: 0,
+        asDocument: true
+      });
     }
+  };
+
+  const handleMediaOrAudioPicked = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    stageMediaFile(file, false);
   };
 
   const handleP2PPicked = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -220,7 +300,6 @@ export default function ChatComposer({
     onSendLargeP2P(file);
   };
 
-  // Live Webcam Snap & Send
   const captureFromWebcam = () => {
     const video = videoRef.current;
     if (!video) return;
@@ -234,16 +313,18 @@ export default function ChatComposer({
     setCapturedPhotoUrl(dataUrl);
   };
 
-  const sendCapturedPhoto = async () => {
+  const sendCapturedPhoto = async (asViewOnce = false) => {
     if (!capturedPhotoUrl) return;
     const res = await fetch(capturedPhotoUrl);
     const blob = await res.blob();
     const photoFile = new File([blob], `camera-${Date.now()}.jpg`, { type: 'image/jpeg' });
-    onSendFile(photoFile);
+    onSendFile(photoFile, {
+      viewOnce: asViewOnce,
+      viewDurationSec: asViewOnce ? 10 : 0
+    });
     setRichModal(null);
   };
 
-  // Custom Sticker Resizer (256x256 PNG so it sends cleanly inside E2EE frames)
   const handleStickerImagePicked = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -298,7 +379,7 @@ export default function ChatComposer({
         stream.getTracks().forEach((t) => t.stop());
         const blob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
         const voiceFile = new File([blob], `voice-${Date.now()}.webm`, { type: 'audio/webm' });
-        onSendFile(voiceFile);
+        stageMediaFile(voiceFile, false);
       };
 
       mediaRecorderRef.current = recorder;
@@ -343,22 +424,21 @@ export default function ChatComposer({
       <input
         ref={docInputRef}
         type="file"
-        accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv,.zip,.rar,*/*"
-        onChange={handleFilePicked}
+        onChange={handleDocPicked}
         className="hidden"
       />
       <input
         ref={mediaInputRef}
         type="file"
         accept="image/*,video/*"
-        onChange={handleFilePicked}
+        onChange={handleMediaOrAudioPicked}
         className="hidden"
       />
       <input
         ref={audioInputRef}
         type="file"
         accept="audio/*"
-        onChange={handleFilePicked}
+        onChange={handleMediaOrAudioPicked}
         className="hidden"
       />
       <input
@@ -369,6 +449,27 @@ export default function ChatComposer({
         className="hidden"
       />
       <input ref={p2pInputRef} type="file" onChange={handleP2PPicked} className="hidden" />
+
+      {/* Quoted Reply Banner */}
+      {replyTo && (
+        <div
+          className={`mb-2.5 px-3 py-2 rounded-2xl border-l-4 border-[#0B996E] flex items-center justify-between gap-2 text-xs ${subSurface}`}
+        >
+          <div className="min-w-0">
+            <div className="font-semibold text-[#0B996E] flex items-center gap-1">
+              <Reply className="w-3 h-3" /> Replying to @{replyTo.sender}
+            </div>
+            <div className="truncate opacity-80 mt-0.5">{replyTo.preview}</div>
+          </div>
+          <button
+            type="button"
+            onClick={onClearReply}
+            className="p-1 rounded-full opacity-70 hover:opacity-100 cursor-pointer shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Emoji & Quick Emote Popover */}
       {showEmoji && (
@@ -445,7 +546,7 @@ export default function ChatComposer({
         </div>
       )}
 
-      {/* Full 8-Option WhatsApp Attachment Menu + 100GB P2P */}
+      {/* Full 8-Option Attachment Menu + 100GB P2P */}
       {showRichMenu && (
         <div
           className={`absolute bottom-full left-3 mb-2 w-56 p-1.5 rounded-2xl border shadow-2xl space-y-0.5 z-20 ${surfaceClass} ${borderClass}`}
@@ -471,7 +572,7 @@ export default function ChatComposer({
             className={`w-full px-3 py-2 rounded-xl text-xs font-medium flex items-center gap-3 cursor-pointer ${menuRowHover}`}
           >
             <ImageIcon className="w-4 h-4 text-sky-500 shrink-0" />
-            <span>Photos &amp; videos</span>
+            <span>Photos &amp; videos (1×)</span>
           </button>
 
           <button
@@ -495,7 +596,7 @@ export default function ChatComposer({
             className={`w-full px-3 py-2 rounded-xl text-xs font-medium flex items-center gap-3 cursor-pointer ${menuRowHover}`}
           >
             <Headphones className="w-4 h-4 text-orange-500 shrink-0" />
-            <span>Audio</span>
+            <span>Audio (1×)</span>
           </button>
 
           <button
@@ -573,7 +674,7 @@ export default function ChatComposer({
             setShowRichMenu((v) => !v);
             setShowEmoji(false);
           }}
-          title="Attachments (Document, Photos, Camera, Audio, Contact, Poll, Event, Sticker)"
+          title="Attachments & View-Once Media"
           className={`w-10 h-10 rounded-full border flex items-center justify-center shrink-0 transition cursor-pointer ${iconBtn}`}
         >
           <Plus className={`w-4 h-4 transition-transform ${showRichMenu ? 'rotate-45' : ''}`} />
@@ -595,7 +696,8 @@ export default function ChatComposer({
           type="text"
           value={draft}
           onChange={(e) => onDraftChange(e.target.value)}
-          placeholder="Write an encrypted message..."
+          onPaste={handlePaste}
+          placeholder="Message or paste screenshot (Ctrl+V)..."
           className={`flex-1 h-10 px-4 rounded-full border text-sm focus:outline-none focus:border-[#0B996E] transition ${subSurface}`}
         />
 
@@ -612,7 +714,7 @@ export default function ChatComposer({
           <button
             type="button"
             onClick={toggleVoiceRecording}
-            title={recording ? 'Stop and send voice note' : 'Record voice note'}
+            title={recording ? 'Stop and preview voice note' : 'Record voice note (supports 1× View-Once)'}
             className={`w-10 h-10 rounded-full border flex items-center justify-center shrink-0 transition cursor-pointer ${
               recording
                 ? 'bg-red-600 border-red-600 text-white animate-pulse'
@@ -623,6 +725,139 @@ export default function ChatComposer({
           </button>
         )}
       </form>
+
+      {/* STAGED MEDIA PREVIEW MODAL (Screenshot Paste + View-Once 1x & Duration Controls) */}
+      {stagedMedia && (
+        <div
+          onClick={() => setStagedMedia(null)}
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              onSendFile(stagedMedia.file, {
+                viewOnce: viewOnceEnabled,
+                viewDurationSec: viewOnceEnabled ? viewDurationSec : 0,
+                caption: stagedCaption.trim() || undefined
+              });
+              setStagedMedia(null);
+            }}
+            onClick={(e) => e.stopPropagation()}
+            className={`w-full max-w-md rounded-3xl border p-5 space-y-4 shadow-2xl ${surfaceClass} ${borderClass}`}
+          >
+            <div className="flex items-center justify-between">
+              <h3 className={`font-bold text-sm ${isDark ? 'text-white' : 'text-[#1B1B1B]'}`}>
+                Send Encrypted{' '}
+                {stagedMedia.kind === 'video'
+                  ? 'Video'
+                  : stagedMedia.kind === 'audio'
+                  ? 'Voice / Audio'
+                  : 'Photo / Screenshot'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setStagedMedia(null)}
+                className="p-1.5 rounded-full opacity-70 hover:opacity-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="rounded-2xl overflow-hidden bg-black/90 flex items-center justify-center max-h-64 p-2">
+              {stagedMedia.kind === 'image' && (
+                <img
+                  src={stagedMedia.previewUrl}
+                  alt="Preview"
+                  className="max-h-60 rounded-xl object-contain"
+                />
+              )}
+              {stagedMedia.kind === 'video' && (
+                <video
+                  src={stagedMedia.previewUrl}
+                  controls
+                  className="max-h-60 rounded-xl"
+                />
+              )}
+              {stagedMedia.kind === 'audio' && (
+                <div className="w-full p-5 text-center space-y-2 text-white">
+                  <Headphones className="w-10 h-10 mx-auto text-[#0B996E]" />
+                  <div className="text-xs font-mono truncate">{stagedMedia.file.name}</div>
+                  <audio src={stagedMedia.previewUrl} controls className="w-full" />
+                </div>
+              )}
+            </div>
+
+            {/* View-Once (1x) + Auto-Delete Timer Bar */}
+            <div
+              className={`p-3 rounded-2xl border space-y-2.5 ${subSurface} ${
+                viewOnceEnabled ? 'border-[#0B996E]' : ''
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setViewOnceEnabled((v) => !v)}
+                  className={`px-3.5 py-1.5 rounded-full text-xs font-bold flex items-center gap-1.5 cursor-pointer transition ${
+                    viewOnceEnabled
+                      ? 'bg-[#0B996E] text-white shadow-xs'
+                      : iconBtn
+                  }`}
+                >
+                  <span className="w-5 h-5 rounded-full border border-current flex items-center justify-center text-[10px]">
+                    1×
+                  </span>
+                  <span>{viewOnceEnabled ? 'View Once: ON' : 'Set View Once (1×)'}</span>
+                </button>
+
+                {viewOnceEnabled && (
+                  <div className="flex items-center gap-1.5 text-xs">
+                    <Clock className="w-3.5 h-3.5 text-[#0B996E]" />
+                    <select
+                      value={viewDurationSec}
+                      onChange={(e) => setViewDurationSec(Number(e.target.value))}
+                      className={`h-8 px-2.5 rounded-xl border text-xs font-semibold ${surfaceClass}`}
+                    >
+                      {stagedMedia.kind !== 'image' && (
+                        <option value={0}>Full playback</option>
+                      )}
+                      <option value={5}>5 sec timer</option>
+                      <option value={10}>10 sec timer</option>
+                      <option value={30}>30 sec timer</option>
+                      <option value={60}>60 sec timer</option>
+                    </select>
+                  </div>
+                )}
+              </div>
+
+              {viewOnceEnabled && (
+                <p className="text-[11px] text-[#0B996E] leading-snug">
+                  Self-destructs permanently from database &amp; chat history after recipient opens
+                  it. Downloads disabled &amp; screenshot alerts enforced.
+                </p>
+              )}
+            </div>
+
+            {!viewOnceEnabled && (
+              <input
+                type="text"
+                value={stagedCaption}
+                onChange={(e) => setStagedCaption(e.target.value)}
+                placeholder="Add a caption (optional)..."
+                className={`w-full h-10 px-4 rounded-full border text-xs focus:outline-none focus:border-[#0B996E] ${subSurface}`}
+              />
+            )}
+
+            <button
+              type="submit"
+              disabled={sending}
+              className={`w-full h-11 rounded-full text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 ${primaryPill}`}
+            >
+              <Send className="w-4 h-4" />
+              {viewOnceEnabled ? 'Send 1× View-Once Media' : 'Send Encrypted'}
+            </button>
+          </form>
+        </div>
+      )}
 
       {/* Modals: Camera / New Sticker / Poll / Event / Contact */}
       {richModal && (
@@ -655,7 +890,6 @@ export default function ChatComposer({
               </button>
             </div>
 
-            {/* LIVE CAMERA MODAL */}
             {richModal === 'camera' && (
               <div className="space-y-3">
                 {cameraError ? (
@@ -685,16 +919,23 @@ export default function ChatComposer({
                         <button
                           type="button"
                           onClick={() => setCapturedPhotoUrl(null)}
-                          className={`flex-1 h-10 rounded-full border text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer ${iconBtn}`}
+                          className={`px-3 h-10 rounded-full border text-xs font-semibold flex items-center justify-center gap-1 cursor-pointer ${iconBtn}`}
                         >
                           <RefreshCw className="w-3.5 h-3.5" /> Retake
                         </button>
                         <button
                           type="button"
-                          onClick={sendCapturedPhoto}
+                          onClick={() => sendCapturedPhoto(true)}
+                          className="px-3.5 h-10 rounded-full bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold flex items-center justify-center gap-1 cursor-pointer"
+                        >
+                          1× Once
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => sendCapturedPhoto(false)}
                           className={`flex-1 h-10 rounded-full text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer ${primaryPill}`}
                         >
-                          <Send className="w-3.5 h-3.5" /> Send Photo
+                          <Send className="w-3.5 h-3.5" /> Send
                         </button>
                       </>
                     ) : (
@@ -711,7 +952,6 @@ export default function ChatComposer({
               </div>
             )}
 
-            {/* CUSTOM STICKER CREATOR MODAL */}
             {richModal === 'sticker' && (
               <div className="space-y-3">
                 <div
@@ -727,9 +967,7 @@ export default function ChatComposer({
                   ) : (
                     <>
                       <Upload className="w-6 h-6 text-[#0B996E] mb-2" />
-                      <div className="text-xs font-semibold">
-                        Click to choose any image
-                      </div>
+                      <div className="text-xs font-semibold">Click to choose any image</div>
                       <div className="text-[11px] opacity-70 mt-0.5">
                         Auto-converted to a 256×256 E2EE sticker
                       </div>
@@ -757,7 +995,6 @@ export default function ChatComposer({
               </div>
             )}
 
-            {/* POLL MODAL */}
             {richModal === 'poll' && (
               <form onSubmit={submitPoll} className="space-y-3">
                 <input
@@ -802,7 +1039,6 @@ export default function ChatComposer({
               </form>
             )}
 
-            {/* EVENT MODAL */}
             {richModal === 'event' && (
               <form onSubmit={submitEvent} className="space-y-3">
                 <input
@@ -835,7 +1071,6 @@ export default function ChatComposer({
               </form>
             )}
 
-            {/* CONTACT MODAL */}
             {richModal === 'contact' && (
               <div className="max-h-60 overflow-y-auto space-y-1.5">
                 {contacts.length === 0 ? (

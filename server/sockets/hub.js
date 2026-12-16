@@ -1,86 +1,20 @@
 /**
 - FILE: server/sockets/hub.js
 - PURPOSE: Real-Time WebSocket Hub — E2EE Direct & Group Messaging,
--          1-on-1 WebRTC Calling, 6-Person Mesh Conference Calls,
--          Public & Private Passkey-Protected Live Rooms with Room Admin Powers,
--          and Admin MITM Sniffer.
+-          Real-Time Emoji Reactions, 1-on-1 WebRTC Calling,
+-          Unlimited WhatsApp-Style Group Voice Chat, 6-Person Mesh Video Conferences,
+-          Public & Private Passkey Rooms, and Admin MITM Sniffer.
  */
 
 const crypto = require('crypto');
 const db = require('../config/db');
 const { verifyToken } = require('../middleware/auth');
 
-const MAX_CONFERENCE_PEERS = 6;
+const MAX_VIDEO_CONFERENCE_PEERS = 6;
 
 function attachSocketHub(io, app) {
   const onlineSockets = new Map();
-
-  // Live Rooms (Public + Private Passkey-Protected)
-  const liveRooms = new Map([
-    [
-      'general',
-      {
-        id: 'general',
-        name: 'general',
-        topic: 'Open hangout for everyone on Xongjog',
-        isPrivate: false,
-        passkey: '',
-        locked: false,
-        createdBy: 'system',
-        members: new Set(),
-        kicked: new Set(),
-        messages: []
-      }
-    ],
-    [
-      'tech-talk',
-      {
-        id: 'tech-talk',
-        name: 'tech-talk',
-        topic: 'Coding, networking, security & project demos',
-        isPrivate: false,
-        passkey: '',
-        locked: false,
-        createdBy: 'system',
-        members: new Set(),
-        kicked: new Set(),
-        messages: []
-      }
-    ],
-    [
-      'campus-lounge',
-      {
-        id: 'campus-lounge',
-        name: 'campus-lounge',
-        topic: 'Casual chat & group study voice sessions',
-        isPrivate: false,
-        passkey: '',
-        locked: false,
-        createdBy: 'system',
-        members: new Set(),
-        kicked: new Set(),
-        messages: []
-      }
-    ],
-    [
-      'study-hall',
-      {
-        id: 'study-hall',
-        name: 'study-hall',
-        topic: 'Focused study room with audio/video lounge',
-        isPrivate: false,
-        passkey: '',
-        locked: false,
-        createdBy: 'system',
-        members: new Set(),
-        kicked: new Set(),
-        messages: []
-      }
-    ]
-  ]);
-
-  // Active 6-person WebRTC Mesh Conferences:
-  // confId -> { title, callType, peers: Map(socketId -> { socketId, username, displayName, callType }) }
+  const liveRooms = new Map();
   const confRooms = new Map();
 
   const mitmState = {
@@ -122,7 +56,6 @@ function attachSocketHub(io, app) {
     };
   }
 
-  // Returns ALL public rooms + any private rooms the user created or already unlocked
   function getRoomListPayload(viewerUsername, viewerRole) {
     const viewer = String(viewerUsername || '').toLowerCase();
     return Array.from(liveRooms.values())
@@ -152,12 +85,13 @@ function attachSocketHub(io, app) {
   function getActiveConferencesPayload() {
     const list = [];
     for (const [confId, entry] of confRooms.entries()) {
-      // Hide private room conferences from the global Calls tab list
       if (confId.startsWith('room:')) {
         const roomId = confId.slice(5);
         const room = liveRooms.get(roomId);
         if (room && room.isPrivate) continue;
       }
+      if (confId.startsWith('group-audio:')) continue;
+
       const peers = Array.from(entry.peers.values());
       if (peers.length === 0) continue;
       list.push({
@@ -165,7 +99,7 @@ function attachSocketHub(io, app) {
         title: entry.title || confId,
         callType: entry.callType || peers[0]?.callType || 'audio',
         count: peers.length,
-        max: MAX_CONFERENCE_PEERS,
+        max: entry.unlimited ? 0 : MAX_VIDEO_CONFERENCE_PEERS,
         participants: peers.map((p) => p.displayName || p.username)
       });
     }
@@ -174,6 +108,24 @@ function attachSocketHub(io, app) {
 
   function broadcastActiveConferences() {
     io.emit('conf:active_list', getActiveConferencesPayload());
+  }
+
+  async function broadcastGroupVoiceState(groupId) {
+    const gid = Number(groupId);
+    if (!gid) return;
+    const entry = confRooms.get(`group-audio:${gid}`);
+    const peers = entry ? Array.from(entry.peers.values()) : [];
+    const members = await db.getGroupMemberUsernames(gid);
+    members.forEach((uname) => {
+      io.to(`user:${String(uname).toLowerCase()}`).emit('group:voice_state', {
+        groupId: gid,
+        count: peers.length,
+        participants: peers.map((p) => ({
+          username: p.username,
+          displayName: p.displayName
+        }))
+      });
+    });
   }
 
   function leaveConference(socket) {
@@ -194,6 +146,9 @@ function attachSocketHub(io, app) {
     socket.data.confId = null;
     if (confId.startsWith('room:')) {
       broadcastRoomList();
+    }
+    if (confId.startsWith('group-audio:')) {
+      broadcastGroupVoiceState(confId.slice('group-audio:'.length));
     }
     broadcastActiveConferences();
   }
@@ -345,6 +300,27 @@ function attachSocketHub(io, app) {
         await persistAndDeliver(frame);
       } catch (err) {
         socket.emit('socket_error', { error: err.message });
+      }
+    });
+
+    // --- Event A2: Real-Time Message Emoji Reactions ---
+    socket.on('message_reaction', async ({ packetId, chatType, target, emoji }) => {
+      if (!packetId || !target) return;
+      const reactionPayload = {
+        packetId: String(packetId),
+        by: username,
+        emoji: emoji ? String(emoji).slice(0, 8) : null
+      };
+
+      if (chatType === 'group') {
+        const members = await db.getGroupMemberUsernames(Number(target));
+        members.forEach((uname) => {
+          io.to(`user:${String(uname).toLowerCase()}`).emit('message_reaction', reactionPayload);
+        });
+      } else {
+        const cleanTarget = String(target).trim().toLowerCase();
+        io.to(`user:${cleanTarget}`).emit('message_reaction', reactionPayload);
+        io.to(`user:${username}`).emit('message_reaction', reactionPayload);
       }
     });
 
@@ -593,7 +569,6 @@ function attachSocketHub(io, app) {
       io.to(`live:${room.id}`).emit('room:message', msg);
     });
 
-    // Room Admin: Kick member
     socket.on('room:kick', ({ roomId, targetUsername }) => {
       const room = liveRooms.get(String(roomId || '').trim().toLowerCase());
       const target = String(targetUsername || '').trim().toLowerCase();
@@ -642,7 +617,6 @@ function attachSocketHub(io, app) {
       broadcastRoomList();
     });
 
-    // Room Admin: Lock / Unlock Room
     socket.on('room:toggle_lock', ({ roomId, locked }) => {
       const room = liveRooms.get(String(roomId || '').trim().toLowerCase());
       if (!room) return;
@@ -655,7 +629,6 @@ function attachSocketHub(io, app) {
       broadcastRoomList();
     });
 
-    // Room Admin: Change Room Passkey / Privacy
     socket.on('room:change_passkey', ({ roomId, isPrivate, passkey }) => {
       const room = liveRooms.get(String(roomId || '').trim().toLowerCase());
       if (!room) return;
@@ -680,16 +653,11 @@ function attachSocketHub(io, app) {
       });
     });
 
-    // Room Admin: Delete Room
     socket.on('room:delete', ({ roomId }) => {
       const room = liveRooms.get(String(roomId || '').trim().toLowerCase());
       if (!room) return;
       if (!isRoomAdmin(room, username, role)) {
         socket.emit('room:error', { error: 'Only the room admin can delete this room.' });
-        return;
-      }
-      if (room.createdBy === 'system' && role !== 'admin') {
-        socket.emit('room:error', { error: 'Default public rooms can only be deleted by the platform admin.' });
         return;
       }
 
@@ -714,14 +682,31 @@ function attachSocketHub(io, app) {
       broadcastActiveConferences();
     });
 
-    // --- Event C4: 6-Person WebRTC Mesh Conference Calls ---
+    // --- Event C4: WebRTC Mesh Conferences ---
     socket.on('conf:list', () => {
       socket.emit('conf:active_list', getActiveConferencesPayload());
     });
 
-    socket.on('conf:join', ({ confId, callType, displayName, title }) => {
+    socket.on('group:voice_query', ({ groupId }) => {
+      const gid = Number(groupId);
+      if (!gid) return;
+      const entry = confRooms.get(`group-audio:${gid}`);
+      const peers = entry ? Array.from(entry.peers.values()) : [];
+      socket.emit('group:voice_state', {
+        groupId: gid,
+        count: peers.length,
+        participants: peers.map((p) => ({
+          username: p.username,
+          displayName: p.displayName
+        }))
+      });
+    });
+
+    socket.on('conf:join', ({ confId, callType, displayName, title, unlimited }) => {
       const cleanId = String(confId || '').trim().toLowerCase();
       if (!cleanId) return;
+
+      const isUnlimited = Boolean(unlimited) || cleanId.startsWith('group-audio:');
 
       if (socket.data.confId && socket.data.confId !== cleanId) {
         leaveConference(socket);
@@ -731,17 +716,18 @@ function attachSocketHub(io, app) {
         confRooms.set(cleanId, {
           title: String(title || cleanId).slice(0, 80),
           callType: callType === 'video' ? 'video' : 'audio',
+          unlimited: isUnlimited,
           peers: new Map()
         });
       }
       const entry = confRooms.get(cleanId);
       const room = entry.peers;
 
-      if (!room.has(socket.id) && room.size >= MAX_CONFERENCE_PEERS) {
+      if (!isUnlimited && !room.has(socket.id) && room.size >= MAX_VIDEO_CONFERENCE_PEERS) {
         socket.emit('conf:full', {
           confId: cleanId,
-          max: MAX_CONFERENCE_PEERS,
-          message: `Conference room is full (max ${MAX_CONFERENCE_PEERS} participants).`
+          max: MAX_VIDEO_CONFERENCE_PEERS,
+          message: `Video conference room is full (max ${MAX_VIDEO_CONFERENCE_PEERS} participants).`
         });
         return;
       }
@@ -763,6 +749,9 @@ function attachSocketHub(io, app) {
 
       if (cleanId.startsWith('room:')) {
         broadcastRoomList();
+      }
+      if (cleanId.startsWith('group-audio:')) {
+        broadcastGroupVoiceState(cleanId.slice('group-audio:'.length));
       }
       broadcastActiveConferences();
     });

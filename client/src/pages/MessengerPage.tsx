@@ -4,6 +4,9 @@ import {
   Lock,
   Unlock,
   KeyRound,
+  Eye,
+  EyeOff,
+  AudioLines,
   Search,
   Send,
   Video,
@@ -44,7 +47,14 @@ import {
   CheckSquare,
   Square,
   MoreVertical,
-  ArrowRight
+  Flag,
+  Reply,
+  Forward,
+  Pin,
+  Star,
+  Flame,
+  Clock,
+  Download
 } from 'lucide-react';
 import {
   encryptDirectPayload,
@@ -58,7 +68,10 @@ import {
 } from '../crypto/engine';
 import CallModal, { type CallPeer } from '../components/CallModal';
 import ConferenceModal from '../components/ConferenceModal';
-import ChatComposer from '../components/ChatComposer';
+import ChatComposer, {
+  type ReplyTargetInfo,
+  type EphemeralMediaOptions
+} from '../components/ChatComposer';
 import P2PFileTransfer from '../components/P2PFileTransfer';
 import StatusSection from '../components/StatusSection';
 import XongjogLogo from '../components/XongjogLogo';
@@ -136,6 +149,7 @@ interface ActiveConferenceState {
   confId: string;
   title: string;
   callType: 'audio' | 'video';
+  unlimited?: boolean;
 }
 
 interface LiveConferenceSummary {
@@ -145,6 +159,12 @@ interface LiveConferenceSummary {
   count: number;
   max: number;
   participants: string[];
+}
+
+interface GroupVoiceSessionState {
+  groupId: number;
+  count: number;
+  participants: { username: string; displayName: string }[];
 }
 
 interface LocalProfile {
@@ -166,8 +186,40 @@ interface ContextMenuState {
   y: number;
 }
 
+interface ReportModalState {
+  targetType: 'user' | 'group' | 'room';
+  targetId: string;
+  targetLabel: string;
+  packetId?: string;
+}
+
+interface ViewOnceMeta {
+  viewOnce: boolean;
+  viewDurationSec: number;
+  mediaKind: 'image' | 'video' | 'audio';
+  fileName: string;
+  dataUrl: string;
+}
+
+interface ActiveViewOnceSession {
+  msg: DecryptedMessage;
+  meta: ViewOnceMeta;
+  remainingSec: number;
+  blurred: boolean;
+}
+
 const THEME_STORAGE_KEY = 'xongjog_theme';
 const TRANSLATE_LANGS = ['English', 'Assamese', 'Hindi', 'Bengali'] as const;
+const REACTION_EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏'] as const;
+
+const REPORT_CATEGORIES = [
+  { id: 'spam', label: 'Spam or Unwanted Messages', critical: false },
+  { id: 'harassment', label: 'Harassment, Bullying or Hate', critical: false },
+  { id: 'fake_account', label: 'Impersonation / Fake Account', critical: false },
+  { id: 'inappropriate', label: 'Inappropriate Content', critical: false },
+  { id: 'csam', label: 'CSAM / Child Exploitation (Critical)', critical: true },
+  { id: 'severe_threat', label: 'Severe Violence / Credible Threat (Critical)', critical: true }
+] as const;
 
 const BREVO_LIGHT_CANVAS: React.CSSProperties = {
   backgroundColor: '#FAF9F5',
@@ -199,8 +251,81 @@ function showBrowserNotification(title: string, body: string, requireInteraction
       n.close();
     };
   } catch {
-    // Ignore on browsers that restrict Notification constructor
+    // Ignore
   }
+}
+
+function triggerFileDownload(dataUrl: string, fileName?: string | null) {
+  const link = document.createElement('a');
+  link.href = dataUrl;
+  link.download = fileName || 'xongjog-download';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+}
+
+function parseQuotedEnvelope(rawText: string): {
+  replyTo?: ReplyTargetInfo;
+  forwarded?: boolean;
+  body: string;
+} {
+  if (rawText.startsWith('CW_MSG::')) {
+    try {
+      const parsed = JSON.parse(rawText.slice(8));
+      return {
+        replyTo: parsed.replyTo,
+        forwarded: Boolean(parsed.forwarded),
+        body: String(parsed.body ?? '')
+      };
+    } catch {
+      return { body: rawText };
+    }
+  }
+  return { body: rawText };
+}
+
+function parseViewOnceMetadata(msg: DecryptedMessage): ViewOnceMeta | null {
+  if (msg.kind !== 'file' || !msg.fileDataUrl) return null;
+  if (msg.text.startsWith('CW_VIEWONCE::')) {
+    try {
+      const meta = JSON.parse(msg.text.slice(13));
+      return {
+        viewOnce: true,
+        viewDurationSec: Number(meta.viewDurationSec) || 0,
+        mediaKind: meta.mediaKind || 'image',
+        fileName: msg.fileName || 'view-once-media',
+        dataUrl: msg.fileDataUrl
+      };
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function formatMessagePreview(
+  msg: Pick<DecryptedMessage, 'kind' | 'text' | 'fileName' | 'fileDataUrl'>
+): string {
+  if (msg.kind === 'file') {
+    if (msg.text.startsWith('CW_VIEWONCE::')) return '1× View-Once media';
+    if (msg.text.startsWith('CW_DOC::')) return msg.fileName || msg.text.slice(8) || 'Document';
+    return msg.fileName || 'Attachment';
+  }
+  const parsed = parseQuotedEnvelope(msg.text);
+  if (parsed.body.startsWith('CW_RICH::')) {
+    try {
+      const rich = JSON.parse(parsed.body.slice(9));
+      if (rich.type === 'poll') return `Poll: ${rich.question}`;
+      if (rich.type === 'event') return `Event: ${rich.title}`;
+      if (rich.type === 'contact') return `Contact: @${rich.username}`;
+      if (rich.type === 'sticker') return 'Sticker';
+      if (rich.type === 'emote') return `${rich.emoji || ''} ${rich.label || 'Emote'}`.trim();
+    } catch {
+      // Ignore
+    }
+    return 'Rich message';
+  }
+  return parsed.body || 'Encrypted message';
 }
 
 export default function MessengerPage({ session, onLogout }: MessengerPageProps) {
@@ -208,15 +333,16 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
   const socketRef = useRef<Socket | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
+  const cameraAvatarInputRef = useRef<HTMLInputElement | null>(null);
+  const cropVideoRef = useRef<HTMLVideoElement | null>(null);
+  const cropStreamRef = useRef<MediaStream | null>(null);
   const seqCountersRef = useRef<Record<string, number>>({});
   const groupAesCacheRef = useRef<Record<number, CryptoKey>>({});
 
-  // Typing debounce timers (fixes stuck "typing...")
   const typingIdleTimerRef = useRef<number | null>(null);
   const typingTargetRef = useRef<string | null>(null);
   const peerTypingTimerRef = useRef<number | null>(null);
 
-  // Synced Theme State
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
     const saved = localStorage.getItem(THEME_STORAGE_KEY);
     if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
@@ -247,21 +373,19 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     setThemeMode((prev) => (prev === 'light' ? 'dark' : prev === 'dark' ? 'system' : 'light'));
   };
 
-  // Request Browser Notification permission once
   useEffect(() => {
     if ('Notification' in window && Notification.permission === 'default') {
       Notification.requestPermission().catch(() => {});
     }
   }, []);
 
-  // Synced Profile State (backed by PostgreSQL + localStorage cache)
   const profileStorageKey = `cw_profile_${user.username}`;
   const [profile, setProfile] = useState<LocalProfile>(() => {
     try {
       const saved = localStorage.getItem(profileStorageKey);
       if (saved) return JSON.parse(saved);
     } catch {
-      // Ignore parse error
+      // Ignore
     }
     return {
       displayName: user.displayName || user.username,
@@ -274,7 +398,25 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
   const [nameDraft, setNameDraft] = useState(profile.displayName);
   const [aboutDraft, setAboutDraft] = useState(profile.about);
 
-  // Navigation & Directory State
+  const [showPhotoSourceModal, setShowPhotoSourceModal] = useState(false);
+  const [liveWebcamOpen, setLiveWebcamOpen] = useState(false);
+  const [webcamError, setWebcamError] = useState('');
+
+  const [cropSourceUrl, setCropSourceUrl] = useState<string | null>(null);
+  const [cropNaturalSize, setCropNaturalSize] = useState<{ w: number; h: number }>({
+    w: 1,
+    h: 1
+  });
+  const [cropZoom, setCropZoom] = useState(1);
+  const [cropOffset, setCropOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [cropRotation, setCropRotation] = useState<0 | 90 | 180 | 270>(0);
+  const cropDraggingRef = useRef<{
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+  } | null>(null);
+
   const [tab, setTab] = useState<SidebarTab>('chats');
   const [chatFilter, setChatFilter] = useState<ChatFilter>('all');
   const [contacts, setContacts] = useState<RichContact[]>([]);
@@ -285,9 +427,9 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
   const [discoverGroups, setDiscoverGroups] = useState<SearchGroupResult[]>([]);
   const [statuses, setStatuses] = useState<StatusItem[]>([]);
 
-  // Active Conversation State
   const [selectedContact, setSelectedContact] = useState<RichContact | null>(null);
   const [selectedGroup, setSelectedGroup] = useState<GroupInfo | null>(null);
+  const [groupVoiceState, setGroupVoiceState] = useState<GroupVoiceSessionState | null>(null);
   const [showContactInfo, setShowContactInfo] = useState(false);
   const [showGroupInfo, setShowGroupInfo] = useState(false);
   const [groupInfoTab, setGroupInfoTab] = useState<GroupInfoTab>('members');
@@ -299,7 +441,28 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
   const [typingPeer, setTypingPeer] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
 
-  // Public & Private Passkey-Protected Live Rooms + Admin State
+  const [reactionsByPacket, setReactionsByPacket] = useState<
+    Record<string, Record<string, string>>
+  >({});
+  const [replyTo, setReplyTo] = useState<ReplyTargetInfo | null>(null);
+  const [forwardMsg, setForwardMsg] = useState<DecryptedMessage | null>(null);
+  const [pinnedPacketIds, setPinnedPacketIds] = useState<string[]>([]);
+  const [starredPacketIds, setStarredPacketIds] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(`cw_starred_${user.username}`);
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const [viewOnceSession, setViewOnceSession] = useState<ActiveViewOnceSession | null>(null);
+
+  const [reportModal, setReportModal] = useState<ReportModalState | null>(null);
+  const [reportCategory, setReportCategory] = useState<string>('spam');
+  const [reportDetails, setReportDetails] = useState<string>('');
+  const [reportBusy, setReportBusy] = useState<boolean>(false);
+
   const [liveRooms, setLiveRooms] = useState<LiveRoomSummary[]>([]);
   const [roomSearchQuery, setRoomSearchQuery] = useState('');
   const [roomSearchResults, setRoomSearchResults] = useState<LiveRoomSummary[]>([]);
@@ -308,28 +471,30 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
   const [newRoomTopic, setNewRoomTopic] = useState('');
   const [newRoomPrivate, setNewRoomPrivate] = useState(false);
   const [newRoomPasskey, setNewRoomPasskey] = useState('');
+  const [showNewRoomKey, setShowNewRoomKey] = useState(false);
   const [selectedRoomId, setSelectedRoomId] = useState<string | null>(null);
   const [activeRoomMeta, setActiveRoomMeta] = useState<LiveRoomSummary | null>(null);
   const [showRoomAdmin, setShowRoomAdmin] = useState(false);
   const [roomPasskeyPrompt, setRoomPasskeyPrompt] = useState<LiveRoomSummary | null>(null);
   const [roomPasskeyInput, setRoomPasskeyInput] = useState('');
+  const [showUnlockPasskey, setShowUnlockPasskey] = useState(false);
   const [roomPasskeyError, setRoomPasskeyError] = useState('');
   const [adminNewPasskey, setAdminNewPasskey] = useState('');
+  const [showAdminPasskey, setShowAdminPasskey] = useState(false);
   const [roomMessages, setRoomMessages] = useState<LiveRoomMessage[]>([]);
   const [roomDraft, setRoomDraft] = useState('');
 
-  // Calls Hub & 6-Person Conference State
   const [activeConference, setActiveConference] = useState<ActiveConferenceState | null>(null);
+  const [confMinimized, setConfMinimized] = useState(false);
   const [liveConferences, setLiveConferences] = useState<LiveConferenceSummary[]>([]);
   const [joinConfCode, setJoinConfCode] = useState('');
 
-  // Group Info Edit State
   const [editingGroupMeta, setEditingGroupMeta] = useState(false);
   const [groupNameDraft, setGroupNameDraft] = useState('');
   const [groupDescDraft, setGroupDescDraft] = useState('');
 
-  // Unread Badges, Banners, Multi-Select Delete & Private Translator
   const [unreadByUser, setUnreadByUser] = useState<Record<string, number>>({});
+  const [lastMessageByPeer, setLastMessageByPeer] = useState<Record<string, string>>({});
   const [incomingNotice, setIncomingNotice] = useState<{ sender: string; text: string } | null>(
     null
   );
@@ -353,7 +518,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
   const [translations, setTranslations] = useState<Record<string, TranslationState>>({});
   const [customTranslateLang, setCustomTranslateLang] = useState('');
 
-  // @XongjogAI State
   const [aiMessages, setAiMessages] = useState<AiTurn[]>([
     {
       id: 'welcome',
@@ -365,7 +529,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
   const [aiPrompt, setAiPrompt] = useState('');
   const [aiLoading, setAiLoading] = useState(false);
 
-  // Create Group Modal State
   const [showGroupModal, setShowGroupModal] = useState(false);
   const [newGroupName, setNewGroupName] = useState('');
   const [newGroupDesc, setNewGroupDesc] = useState('');
@@ -376,12 +539,10 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
   const [createMemberResults, setCreateMemberResults] = useState<RichContact[]>([]);
   const [pickedMembers, setPickedMembers] = useState<RichContact[]>([]);
 
-  // Group Info Drawer: Add Member Later State
   const [addMemberQuery, setAddMemberQuery] = useState('');
   const [addMemberResults, setAddMemberResults] = useState<RichContact[]>([]);
   const [groupActionBusy, setGroupActionBusy] = useState(false);
 
-  // Active 1-on-1 Call + Floating PiP State
   const [activeCall, setActiveCall] = useState<ActiveCallState | null>(null);
   const [callMinimized, setCallMinimized] = useState(false);
   const [outgoingP2P, setOutgoingP2P] = useState<{ file: File; to: string } | null>(null);
@@ -394,7 +555,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     [token]
   );
 
-  // Stop outgoing typing indicator cleanly
   const stopTypingNow = useCallback(() => {
     if (typingIdleTimerRef.current) {
       window.clearTimeout(typingIdleTimerRef.current);
@@ -409,11 +569,188 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     }
   }, []);
 
-  // --- MOBILE HARDWARE BACK BUTTON (popstate) & ACTIVE-CALL TAB GUARD ---
+  const destroyViewOnceMessage = useCallback(
+    async (targetMsg: DecryptedMessage) => {
+      setViewOnceSession(null);
+      try {
+        await fetch(`/api/social/messages/${encodeURIComponent(targetMsg.packetId)}`, {
+          method: 'DELETE',
+          headers: authHeaders()
+        });
+      } catch {
+        // Ignore network error; still remove locally
+      }
+      setMessages((prev) => prev.filter((m) => m.packetId !== targetMsg.packetId));
+      setHiddenPacketIds((prev) => {
+        const merged = Array.from(new Set([...prev, targetMsg.packetId]));
+        try {
+          localStorage.setItem(hiddenStorageKey, JSON.stringify(merged));
+        } catch {
+          // Ignore
+        }
+        return merged;
+      });
+      setInfoToast('1× View-Once media permanently deleted.');
+    },
+    [authHeaders, hiddenStorageKey]
+  );
+
+  useEffect(() => {
+    if (!viewOnceSession) return;
+    const currentMsg = viewOnceSession.msg;
+
+    const onBlur = () =>
+      setViewOnceSession((s) => (s ? { ...s, blurred: true } : null));
+    const onFocus = () =>
+      setViewOnceSession((s) => (s ? { ...s, blurred: false } : null));
+    const onKeyDown = (e: KeyboardEvent) => {
+      const isCapture =
+        e.key === 'PrintScreen' ||
+        ((e.ctrlKey || e.metaKey) && e.shiftKey && ['s', 'S', '3', '4'].includes(e.key));
+      if (isCapture) {
+        setViewOnceSession((s) => (s ? { ...s, blurred: true } : null));
+        socketRef.current?.emit('screenshot_alert', {
+          chatType: selectedGroup ? 'group' : 'direct',
+          target: selectedGroup ? String(selectedGroup.id) : currentMsg.sender.toLowerCase(),
+          action: 'attempted to screenshot your 1× View-Once media'
+        });
+        destroyViewOnceMessage(currentMsg);
+      }
+    };
+
+    window.addEventListener('blur', onBlur);
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('keydown', onKeyDown);
+
+    let timerId: number | null = null;
+    if (viewOnceSession.meta.viewDurationSec > 0) {
+      timerId = window.setInterval(() => {
+        setViewOnceSession((prev) => {
+          if (!prev) return null;
+          if (prev.remainingSec <= 1) {
+            if (timerId) window.clearInterval(timerId);
+            window.setTimeout(() => destroyViewOnceMessage(prev.msg), 0);
+            return null;
+          }
+          return { ...prev, remainingSec: prev.remainingSec - 1 };
+        });
+      }, 1000);
+    }
+
+    return () => {
+      window.removeEventListener('blur', onBlur);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('keydown', onKeyDown);
+      if (timerId) window.clearInterval(timerId);
+    };
+  }, [Boolean(viewOnceSession), destroyViewOnceMessage, selectedGroup]);
+
+  const sendReaction = (packetId: string, emoji: string) => {
+    const existing = reactionsByPacket[packetId]?.[user.username];
+    const nextEmoji = existing === emoji ? null : emoji;
+
+    setReactionsByPacket((prev) => {
+      const copy = { ...(prev[packetId] || {}) };
+      if (nextEmoji) copy[user.username] = nextEmoji;
+      else delete copy[user.username];
+      return { ...prev, [packetId]: copy };
+    });
+
+    socketRef.current?.emit('message_reaction', {
+      packetId,
+      chatType: selectedGroup ? 'group' : 'direct',
+      target: selectedGroup ? String(selectedGroup.id) : selectedContact?.username,
+      emoji: nextEmoji
+    });
+    setContextMenu(null);
+  };
+
+  const toggleStarMessage = (packetId: string) => {
+    setStarredPacketIds((prev) => {
+      const next = prev.includes(packetId)
+        ? prev.filter((id) => id !== packetId)
+        : [...prev, packetId];
+      try {
+        localStorage.setItem(`cw_starred_${user.username}`, JSON.stringify(next));
+      } catch {
+        // Ignore
+      }
+      return next;
+    });
+    setContextMenu(null);
+  };
+
+  const togglePinMessage = (packetId: string) => {
+    setPinnedPacketIds((prev) =>
+      prev.includes(packetId) ? prev.filter((id) => id !== packetId) : [packetId, ...prev]
+    );
+    setContextMenu(null);
+  };
+
+  const askAiAboutMessage = (msg: DecryptedMessage) => {
+    const parsed = parseQuotedEnvelope(msg.text);
+    setContextMenu(null);
+    setSelectedContact(null);
+    setSelectedGroup(null);
+    setTab('ai');
+    setAiPrompt(`Explain or help me respond to this message:\n"${parsed.body}"`);
+  };
+
+  const openReportModal = (target: ReportModalState) => {
+    setReportCategory('spam');
+    setReportDetails('');
+    setReportModal(target);
+  };
+
+  async function handleSubmitReport(e: React.FormEvent) {
+    e.preventDefault();
+    if (!reportModal || reportBusy) return;
+    setReportBusy(true);
+    setBannerError('');
+    try {
+      const res = await fetch('/api/social/reports', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          targetType: reportModal.targetType,
+          targetId: reportModal.targetId,
+          targetLabel: reportModal.targetLabel,
+          category: reportCategory,
+          details: reportDetails.trim(),
+          packetId: reportModal.packetId || null
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not submit report.');
+
+      if (
+        reportModal.targetType === 'room' &&
+        data.autoAction === 'AUTO_LOCKED_ROOM_5_REPORTS'
+      ) {
+        socketRef.current?.emit('room:toggle_lock', {
+          roomId: reportModal.targetId,
+          locked: true
+        });
+      }
+
+      setReportModal(null);
+      setReportDetails('');
+      setInfoToast(data.message || 'Report submitted to Xongjog Automated Safety.');
+    } catch (err: unknown) {
+      setBannerError(err instanceof Error ? err.message : 'Failed to submit report.');
+    } finally {
+      setReportBusy(false);
+    }
+  }
+
   const navStateRef = useRef({
     activeCall: null as ActiveCallState | null,
     callMinimized: false,
     activeConference: null as ActiveConferenceState | null,
+    confMinimized: false,
+    viewOnceSession: null as ActiveViewOnceSession | null,
+    forwardMsg: null as DecryptedMessage | null,
+    reportModal: null as ReportModalState | null,
     showGroupModal: false,
     showGroupInfo: false,
     showContactInfo: false,
@@ -430,6 +767,10 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       activeCall,
       callMinimized,
       activeConference,
+      confMinimized,
+      viewOnceSession,
+      forwardMsg,
+      reportModal,
       showGroupModal,
       showGroupInfo,
       showContactInfo,
@@ -444,6 +785,10 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     activeCall,
     callMinimized,
     activeConference,
+    confMinimized,
+    viewOnceSession,
+    forwardMsg,
+    reportModal,
     showGroupModal,
     showGroupInfo,
     showContactInfo,
@@ -461,22 +806,33 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     const onPopState = () => {
       const s = navStateRef.current;
 
+      if (s.viewOnceSession) {
+        destroyViewOnceMessage(s.viewOnceSession.msg);
+        window.history.pushState({ xongjogGuard: true }, '');
+        return;
+      }
+
       if (s.activeCall && !s.callMinimized) {
         setCallMinimized(true);
         window.history.pushState({ xongjogGuard: true }, '');
         return;
       }
 
-      if (s.roomPasskeyPrompt) {
-        setRoomPasskeyPrompt(null);
+      if (s.activeConference && !s.confMinimized) {
+        setConfMinimized(true);
         window.history.pushState({ xongjogGuard: true }, '');
         return;
       }
-      if (s.showGroupModal) {
+
+      if (s.forwardMsg || s.reportModal || s.roomPasskeyPrompt || s.showGroupModal) {
+        setForwardMsg(null);
+        setReportModal(null);
+        setRoomPasskeyPrompt(null);
         setShowGroupModal(false);
         window.history.pushState({ xongjogGuard: true }, '');
         return;
       }
+
       if (s.showGroupInfo || s.showContactInfo || s.showRoomAdmin) {
         setShowGroupInfo(false);
         setShowContactInfo(false);
@@ -503,7 +859,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       }
 
       if (s.activeCall || s.activeConference) {
-        setInfoToast('Call is still active. Tap End to hang up.');
+        setInfoToast('Call is still active. Tap End or Leave to hang up.');
         window.history.pushState({ xongjogGuard: true }, '');
         return;
       }
@@ -513,7 +869,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
 
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, [stopTypingNow]);
+  }, [stopTypingNow, destroyViewOnceMessage]);
 
   useEffect(() => {
     if (!activeCall && !activeConference) return;
@@ -539,7 +895,24 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     };
   }, [contextMenu]);
 
-  // Persist profile locally AND sync to PostgreSQL + broadcast to peers in real time
+  useEffect(() => {
+    if (!infoToast) return;
+    const t = window.setTimeout(() => setInfoToast(''), 3500);
+    return () => window.clearTimeout(t);
+  }, [infoToast]);
+
+  useEffect(() => {
+    if (!bannerError) return;
+    const t = window.setTimeout(() => setBannerError(''), 5000);
+    return () => window.clearTimeout(t);
+  }, [bannerError]);
+
+  useEffect(() => {
+    if (!incomingNotice) return;
+    const t = window.setTimeout(() => setIncomingNotice(null), 4500);
+    return () => window.clearTimeout(t);
+  }, [incomingNotice]);
+
   const updateProfile = useCallback(
     async (patch: Partial<LocalProfile>) => {
       setProfile((prev) => {
@@ -547,7 +920,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
         try {
           localStorage.setItem(profileStorageKey, JSON.stringify(next));
         } catch {
-          // Ignore quota error
+          // Ignore
         }
         return next;
       });
@@ -574,25 +947,135 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     [authHeaders, profileStorageKey]
   );
 
+  const openCropperWithDataUrl = (dataUrl: string) => {
+    const img = new Image();
+    img.onload = () => {
+      setCropNaturalSize({ w: img.naturalWidth || 400, h: img.naturalHeight || 400 });
+      setCropZoom(1);
+      setCropOffset({ x: 0, y: 0 });
+      setCropRotation(0);
+      setCropSourceUrl(dataUrl);
+    };
+    img.src = dataUrl;
+  };
+
   const handleAvatarUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     if (!file.type.startsWith('image/')) {
       setBannerError('Please select a valid image file (PNG, JPG, WEBP).');
       return;
     }
-    if (file.size > 2 * 1024 * 1024) {
-      setBannerError('Profile photo must be under 2 MB.');
+    if (file.size > 6 * 1024 * 1024) {
+      setBannerError('Image must be under 6 MB before cropping.');
       return;
     }
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === 'string') {
-        updateProfile({ avatarDataUrl: reader.result });
+        setShowPhotoSourceModal(false);
+        openCropperWithDataUrl(reader.result);
       }
     };
     reader.readAsDataURL(file);
-    e.target.value = '';
+  };
+
+  useEffect(() => {
+    if (!liveWebcamOpen) {
+      if (cropStreamRef.current) {
+        cropStreamRef.current.getTracks().forEach((t) => t.stop());
+        cropStreamRef.current = null;
+      }
+      return;
+    }
+
+    let cancelled = false;
+    setWebcamError('');
+
+    navigator.mediaDevices
+      ?.getUserMedia({ video: { facingMode: 'user' }, audio: false })
+      .then((stream) => {
+        if (cancelled) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        cropStreamRef.current = stream;
+        if (cropVideoRef.current) {
+          cropVideoRef.current.srcObject = stream;
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setWebcamError('Could not access camera. Use Gallery / Device instead.');
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      if (cropStreamRef.current) {
+        cropStreamRef.current.getTracks().forEach((t) => t.stop());
+        cropStreamRef.current = null;
+      }
+    };
+  }, [liveWebcamOpen]);
+
+  const snapWebcamForCrop = () => {
+    const vid = cropVideoRef.current;
+    if (!vid) return;
+    const canvas = document.createElement('canvas');
+    canvas.width = vid.videoWidth || 640;
+    canvas.height = vid.videoHeight || 640;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.translate(canvas.width, 0);
+    ctx.scale(-1, 1);
+    ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
+    const snapUrl = canvas.toDataURL('image/jpeg', 0.92);
+    setLiveWebcamOpen(false);
+    setShowPhotoSourceModal(false);
+    openCropperWithDataUrl(snapUrl);
+  };
+
+  const handleConfirmCroppedAvatar = () => {
+    if (!cropSourceUrl) return;
+    const img = new Image();
+    img.onload = () => {
+      const outSize = 512;
+      const canvas = document.createElement('canvas');
+      canvas.width = outSize;
+      canvas.height = outSize;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      ctx.save();
+      ctx.translate(outSize / 2, outSize / 2);
+      ctx.rotate((cropRotation * Math.PI) / 180);
+
+      const rotatedSwap = cropRotation === 90 || cropRotation === 270;
+      const srcW = rotatedSwap ? img.naturalHeight : img.naturalWidth;
+      const srcH = rotatedSwap ? img.naturalWidth : img.naturalHeight;
+
+      const baseScale = Math.max(outSize / srcW, outSize / srcH) * cropZoom;
+      const drawW = img.naturalWidth * baseScale;
+      const drawH = img.naturalHeight * baseScale;
+
+      const panScale = outSize / 260;
+      ctx.drawImage(
+        img,
+        -drawW / 2 + cropOffset.x * panScale,
+        -drawH / 2 + cropOffset.y * panScale,
+        drawW,
+        drawH
+      );
+      ctx.restore();
+
+      const croppedDataUrl = canvas.toDataURL('image/jpeg', 0.9);
+      updateProfile({ avatarDataUrl: croppedDataUrl });
+      setCropSourceUrl(null);
+      setInfoToast('Profile photo updated.');
+    };
+    img.src = cropSourceUrl;
   };
 
   const totalUnread = useMemo(
@@ -631,7 +1114,10 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
   }, [messages, chatSearchTerm, hiddenPacketIds]);
 
   const groupMediaItems = useMemo(
-    () => messages.filter((m) => m.kind === 'file' && Boolean(m.fileDataUrl)),
+    () =>
+      messages.filter(
+        (m) => m.kind === 'file' && Boolean(m.fileDataUrl) && !parseViewOnceMetadata(m)
+      ),
     [messages]
   );
 
@@ -702,7 +1188,17 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
           const parsed = JSON.parse(result.plaintext);
           fileName = parsed.fileName || wire.file_name || 'attachment';
           fileDataUrl = parsed.dataUrl;
-          text = parsed.caption || `Encrypted file: ${fileName}`;
+          if (parsed.viewOnce) {
+            text = `CW_VIEWONCE::${JSON.stringify({
+              viewOnce: true,
+              viewDurationSec: Number(parsed.viewDurationSec) || 0,
+              mediaKind: parsed.mediaKind || 'image'
+            })}`;
+          } else if (parsed.asDocument) {
+            text = `CW_DOC::${fileName}`;
+          } else {
+            text = parsed.caption || `Encrypted file: ${fileName}`;
+          }
         } catch {
           kind = 'text';
         }
@@ -728,7 +1224,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     [keys, user.username]
   );
 
-  // 1. Fetch Initial Social Data + Synced Own Profile
   const loadDirectory = useCallback(async () => {
     const headers = { Authorization: `Bearer ${token}` };
     const [cRes, gRes, stRes, pRes] = await Promise.allSettled([
@@ -797,7 +1292,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     loadDirectory();
   }, [loadDirectory]);
 
-  // 2. Connect Socket.IO Hub & Register Real-Time Event Handlers
   useEffect(() => {
     const socket = io({
       auth: { token },
@@ -819,7 +1313,22 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       loadDirectory();
     });
 
-    // Real-time Stories / Status sync
+    socket.on('messages_read', ({ by }: { by: string }) => {
+      if (!by) return;
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.sender === user.username && m.receiver === by ? { ...m, isRead: true } : m
+        )
+      );
+    });
+
+    socket.on('group:voice_state', (state: GroupVoiceSessionState) => {
+      setGroupVoiceState((prev) => {
+        if (selectedGroup && state.groupId === selectedGroup.id) return state;
+        return prev && prev.groupId === state.groupId ? state : prev;
+      });
+    });
+
     socket.on('statuses_updated', () => {
       loadStatusesOnly();
     });
@@ -827,7 +1336,27 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       loadStatusesOnly();
     });
 
-    // Real-time Profile / Bio / Avatar sync
+    socket.on(
+      'message_reaction',
+      ({
+        packetId,
+        by,
+        emoji
+      }: {
+        packetId: string;
+        by: string;
+        emoji: string | null;
+      }) => {
+        if (!packetId || !by) return;
+        setReactionsByPacket((prev) => {
+          const copy = { ...(prev[packetId] || {}) };
+          if (emoji) copy[by] = emoji;
+          else delete copy[by];
+          return { ...prev, [packetId]: copy };
+        });
+      }
+    );
+
     socket.on(
       'profile_updated',
       (payload: {
@@ -892,6 +1421,9 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       'screenshot_alert',
       ({ from, action }: { from: string; action: string }) => {
         setScreenshotNotice(`@${from} ${action}!`);
+        if (document.hidden) {
+          showBrowserNotification('Xongjog Security Alert', `@${from} ${action}!`, true);
+        }
       }
     );
 
@@ -907,7 +1439,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       }
     );
 
-    // Fixed typing indicator with 3-second receiver auto-clear safety timeout
     socket.on('peer_typing', ({ from, isTyping }: { from: string; isTyping: boolean }) => {
       if (peerTypingTimerRef.current) {
         window.clearTimeout(peerTypingTimerRef.current);
@@ -924,7 +1455,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     });
 
     socket.on('session_revoked', () => {
-      setBannerError('Your session was revoked by an administrator.');
+      setBannerError('Your session was suspended or placed under review by Xongjog Safety.');
       onLogout();
     });
 
@@ -951,7 +1482,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       }
     );
 
-    // Public & Private Live Rooms events
     socket.on('room:list', (list: LiveRoomSummary[]) => {
       const arr = Array.isArray(list) ? list : [];
       setLiveRooms(arr);
@@ -971,6 +1501,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       setNewRoomTopic('');
       setNewRoomPrivate(false);
       setNewRoomPasskey('');
+      setShowNewRoomKey(false);
       setInfoToast(
         room.isPrivate
           ? `Private room #${room.name} created! Share the name & passkey to invite others.`
@@ -984,6 +1515,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       ({ room, messages: hist }: { room: LiveRoomSummary; messages: LiveRoomMessage[] }) => {
         setRoomPasskeyPrompt(null);
         setRoomPasskeyInput('');
+        setShowUnlockPasskey(false);
         setRoomPasskeyError('');
         setSelectedContact(null);
         setSelectedGroup(null);
@@ -1043,9 +1575,16 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       if (peerTypingTimerRef.current) window.clearTimeout(peerTypingTimerRef.current);
       socket.disconnect();
     };
-  }, [token, user.username, onLogout, loadDirectory, loadStatusesOnly, profileStorageKey]);
+  }, [
+    token,
+    user.username,
+    onLogout,
+    loadDirectory,
+    loadStatusesOnly,
+    profileStorageKey,
+    selectedGroup
+  ]);
 
-  // Room search debounce
   useEffect(() => {
     const q = roomSearchQuery.trim();
     if (!q) {
@@ -1058,29 +1597,58 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     return () => window.clearTimeout(timer);
   }, [roomSearchQuery]);
 
-  // Screenshot shortcut detector
   useEffect(() => {
     if (!selectedContact && !selectedGroup) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      const isPrintScreen = e.key === 'PrintScreen';
+    let lastAlertAt = 0;
+
+    const notifyCapture = (reason: string) => {
+      const now = Date.now();
+      if (now - lastAlertAt < 2500) return;
+      lastAlertAt = now;
+
+      const target = selectedGroup
+        ? String(selectedGroup.id)
+        : selectedContact?.username?.trim().toLowerCase();
+      if (!target) return;
+
+      socketRef.current?.emit('screenshot_alert', {
+        chatType: selectedGroup ? 'group' : 'direct',
+        target,
+        action: reason
+      });
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      const isPrintScreen = e.key === 'PrintScreen' || e.code === 'PrintScreen';
       const isCaptureCombo =
         (e.ctrlKey || e.metaKey) && e.shiftKey && ['s', 'S', '3', '4'].includes(e.key);
       if (isPrintScreen || isCaptureCombo) {
-        socketRef.current?.emit('screenshot_alert', {
-          chatType: selectedGroup ? 'group' : 'direct',
-          target: selectedGroup ? String(selectedGroup.id) : selectedContact?.username,
-          action: 'took a screenshot'
-        });
+        notifyCapture('took a screenshot of the chat');
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+
+    const onMetaOrWinKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Meta' || e.key === 'OS') {
+        window.setTimeout(() => {
+          if (document.hasFocus() === false) {
+            notifyCapture('may have captured a screenshot using screen snipping');
+          }
+        }, 350);
+      }
+    };
+
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('keydown', onMetaOrWinKeyDown);
+    return () => {
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('keydown', onMetaOrWinKeyDown);
+    };
   }, [selectedContact, selectedGroup]);
 
-  // Private AI / Romanized Language Translator
   async function handleTranslateMessage(msg: DecryptedMessage, targetLang: string) {
     setContextMenu(null);
-    if (!msg.text || msg.kind !== 'text' || msg.text.startsWith('CW_RICH::')) return;
+    const parsed = parseQuotedEnvelope(msg.text);
+    if (!parsed.body || msg.kind !== 'text' || parsed.body.startsWith('CW_RICH::')) return;
 
     setTranslations((prev) => ({
       ...prev,
@@ -1091,7 +1659,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       const res = await fetch('/api/ai/translate', {
         method: 'POST',
         headers: authHeaders(),
-        body: JSON.stringify({ text: msg.text, targetLang })
+        body: JSON.stringify({ text: parsed.body, targetLang })
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Translation failed');
@@ -1099,7 +1667,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       setTranslations((prev) => ({
         ...prev,
         [msg.packetId]: {
-          text: data.translated || msg.text,
+          text: data.translated || parsed.body,
           targetLang,
           detectedLang: data.detectedLang,
           loading: false
@@ -1183,7 +1751,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     }
   }
 
-  // 3. Real-Time Incoming Encrypted Message Listener
   useEffect(() => {
     const socket = socketRef.current;
     if (!socket) return;
@@ -1193,7 +1760,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       const isGroup = wire.chat_type === 'group';
 
       if (isDirect && wire.sender && wire.sender !== user.username) {
-        // Clear typing indicator immediately when peer's message arrives
         setTypingPeer((curr) => (curr === wire.sender ? null : curr));
 
         const isViewingSender = selectedContact?.username === wire.sender;
@@ -1218,6 +1784,13 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
             ...prev
           ];
         });
+
+        setLastMessageByPeer((prev) => ({
+          ...prev,
+          [wire.sender]:
+            prev[wire.sender] ||
+            (wire.msg_kind === 'file' ? wire.file_name || 'Attachment' : 'Encrypted message')
+        }));
 
         fetch(`/api/social/users/search?q=${encodeURIComponent(wire.sender)}`, {
           headers: { Authorization: `Bearer ${token}` }
@@ -1274,6 +1847,11 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
             selectedContact?.rsaSignPub;
 
       const dec = await decryptWireMessage(wire, senderPub, groupKey);
+      if (isDirect) {
+        const peerKey = wire.sender === user.username ? wire.receiver : wire.sender;
+        setLastMessageByPeer((prev) => ({ ...prev, [peerKey]: formatMessagePreview(dec) }));
+      }
+
       setMessages((prev) => {
         const exists = prev.some(
           (m) =>
@@ -1313,7 +1891,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     user.username
   ]);
 
-  // 4. Load Direct Chat History
   useEffect(() => {
     if (!selectedContact) return;
     let cancelled = false;
@@ -1345,6 +1922,13 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       seqCountersRef.current[`direct:${selectedContact.username}`] = maxSeq;
       if (!cancelled) {
         setMessages(decrypted);
+        if (decrypted.length > 0) {
+          const last = decrypted[decrypted.length - 1];
+          setLastMessageByPeer((prev) => ({
+            ...prev,
+            [selectedContact.username]: formatMessagePreview(last)
+          }));
+        }
         socketRef.current?.emit('messages_read', { peer: selectedContact.username });
       }
     };
@@ -1355,10 +1939,13 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     };
   }, [decryptWireMessage, selectedContact?.username, token, user.rsaSignPub, user.username]);
 
-  // 5. Load Group Chat History
   useEffect(() => {
-    if (!selectedGroup) return;
+    if (!selectedGroup) {
+      setGroupVoiceState(null);
+      return;
+    }
     let cancelled = false;
+    socketRef.current?.emit('group:voice_query', { groupId: selectedGroup.id });
 
     const loadGroup = async () => {
       const aesKey = await getGroupAesKey(selectedGroup);
@@ -1397,14 +1984,12 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, aiMessages, roomMessages]);
 
-  // 6A. Search Users (Chats Sidebar)
   useEffect(() => {
     const q = searchQuery.trim().replace(/^@/, '');
     if (q.length < 2) {
       setSearchResults([]);
       return;
     }
-
     const timer = window.setTimeout(async () => {
       try {
         const res = await fetch(`/api/social/users/search?q=${encodeURIComponent(q)}`, {
@@ -1419,11 +2004,9 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
         // Ignore
       }
     }, 250);
-
     return () => window.clearTimeout(timer);
   }, [searchQuery, token, user.username]);
 
-  // 6B. Global Group Search (Groups Sidebar)
   useEffect(() => {
     if (tab !== 'groups') return;
     const q = groupSearchQuery.trim();
@@ -1431,7 +2014,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       setDiscoverGroups([]);
       return;
     }
-
     const timer = window.setTimeout(async () => {
       try {
         const res = await fetch(`/api/social/groups/search?q=${encodeURIComponent(q)}`, {
@@ -1446,11 +2028,9 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
         // Ignore
       }
     }, 220);
-
     return () => window.clearTimeout(timer);
   }, [groupSearchQuery, tab, token]);
 
-  // 6C. Search Users for Create Group Modal
   useEffect(() => {
     if (!showGroupModal) return;
     const q = createMemberQuery.trim().replace(/^@/, '');
@@ -1477,7 +2057,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     return () => window.clearTimeout(timer);
   }, [createMemberQuery, pickedMembers, showGroupModal, token, user.username]);
 
-  // 6D. Search Users to Add Later in Group Info Drawer
   useEffect(() => {
     if (!showGroupInfo || !selectedGroup) return;
     const q = addMemberQuery.trim().replace(/^@/, '');
@@ -1505,17 +2084,20 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     return () => window.clearTimeout(timer);
   }, [addMemberQuery, selectedGroup, showGroupInfo, token, user.username]);
 
-  // 7. Send Encrypted Direct / Group Message (clears typing immediately)
   async function sendEncryptedContent(
     plaintext: string,
     msgKind: 'text' | 'file' = 'text',
-    fileName?: string
+    fileName?: string,
+    overrideTarget?: { contact?: RichContact; group?: GroupInfo }
   ) {
     if (!plaintext.trim()) return;
+    const targetContact = overrideTarget?.contact ?? (overrideTarget ? null : selectedContact);
+    const targetGroup = overrideTarget?.group ?? (overrideTarget ? null : selectedGroup);
+
     if (
-      selectedGroup &&
-      selectedGroup.adminOnlyMessaging &&
-      selectedGroup.myRole === 'member'
+      targetGroup &&
+      targetGroup.adminOnlyMessaging &&
+      targetGroup.myRole === 'member'
     ) {
       setBannerError('Only group admins can send messages right now.');
       return;
@@ -1525,41 +2107,59 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     setSending(true);
     setBannerError('');
 
+    let wirePlaintext = plaintext;
+    if (msgKind === 'text' && replyTo && !overrideTarget) {
+      wirePlaintext = `CW_MSG::${JSON.stringify({
+        replyTo,
+        body: plaintext
+      })}`;
+    }
+
     try {
       const packetId =
         typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
           ? crypto.randomUUID()
           : `pkt-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
-      let displayText = plaintext;
+      let displayText = wirePlaintext;
       let fileDataUrl: string | undefined;
       if (msgKind === 'file') {
         try {
-          const parsed = JSON.parse(plaintext);
+          const parsed = JSON.parse(wirePlaintext);
           fileDataUrl = parsed.dataUrl;
-          displayText =
-            parsed.caption || `Encrypted file: ${fileName || parsed.fileName || 'attachment'}`;
+          if (parsed.viewOnce) {
+            displayText = `CW_VIEWONCE::${JSON.stringify({
+              viewOnce: true,
+              viewDurationSec: Number(parsed.viewDurationSec) || 0,
+              mediaKind: parsed.mediaKind || 'image'
+            })}`;
+          } else if (parsed.asDocument) {
+            displayText = `CW_DOC::${fileName || parsed.fileName || 'Document'}`;
+          } else {
+            displayText =
+              parsed.caption || `Encrypted file: ${fileName || parsed.fileName || 'attachment'}`;
+          }
         } catch {
-          displayText = plaintext;
+          displayText = wirePlaintext;
         }
       }
 
-      if (selectedContact) {
-        const roomKey = `direct:${selectedContact.username}`;
+      if (targetContact) {
+        const roomKey = `direct:${targetContact.username}`;
         const seqNum = (seqCountersRef.current[roomKey] || 0) + 1;
         seqCountersRef.current[roomKey] = seqNum;
 
         const enc = await encryptDirectPayload(
-          plaintext,
+          wirePlaintext,
           keys,
-          selectedContact.rsaEncPub,
+          targetContact.rsaEncPub,
           seqNum
         );
 
         socketRef.current?.emit('send_encrypted', {
           packetId,
           chatType: 'direct',
-          receiver: selectedContact.username,
+          receiver: targetContact.username,
           seqNum,
           msgKind,
           fileName: fileName || null,
@@ -1570,41 +2170,47 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
           signature: enc.signature
         });
 
-        setMessages((prev) => [
+        const builtMsg: DecryptedMessage = {
+          id: Date.now(),
+          packetId,
+          sender: user.username,
+          receiver: targetContact.username,
+          seqNum,
+          kind: msgKind,
+          text: displayText,
+          fileName,
+          fileDataUrl,
+          iv: enc.iv,
+          ciphertext: enc.ciphertext,
+          isRead: false,
+          createdAt: new Date().toISOString(),
+          verified: true
+        };
+
+        setLastMessageByPeer((prev) => ({
           ...prev,
-          {
-            id: Date.now(),
-            packetId,
-            sender: user.username,
-            receiver: selectedContact.username,
-            seqNum,
-            kind: msgKind,
-            text: displayText,
-            fileName,
-            fileDataUrl,
-            iv: enc.iv,
-            ciphertext: enc.ciphertext,
-            isRead: false,
-            createdAt: new Date().toISOString(),
-            verified: true
-          }
-        ]);
-      } else if (selectedGroup) {
-        const aesKey = await getGroupAesKey(selectedGroup);
+          [targetContact.username]: formatMessagePreview(builtMsg)
+        }));
+
+        if (!overrideTarget || selectedContact?.username === targetContact.username) {
+          setMessages((prev) => [...prev, builtMsg]);
+        }
+      } else if (targetGroup) {
+        const aesKey = await getGroupAesKey(targetGroup);
         if (!aesKey) {
           throw new Error('Missing unwrapped AES key for this group.');
         }
 
-        const roomKey = `group:${selectedGroup.id}`;
+        const roomKey = `group:${targetGroup.id}`;
         const seqNum = (seqCountersRef.current[roomKey] || 0) + 1;
         seqCountersRef.current[roomKey] = seqNum;
 
-        const enc = await encryptGroupPayload(plaintext, aesKey, keys, seqNum);
+        const enc = await encryptGroupPayload(wirePlaintext, aesKey, keys, seqNum);
 
         socketRef.current?.emit('send_encrypted', {
           packetId,
           chatType: 'group',
-          receiver: String(selectedGroup.id),
+          receiver: String(targetGroup.id),
           seqNum,
           msgKind,
           fileName: fileName || null,
@@ -1613,28 +2219,33 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
           signature: enc.signature
         });
 
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: Date.now(),
-            packetId,
-            sender: user.username,
-            receiver: String(selectedGroup.id),
-            seqNum,
-            kind: msgKind,
-            text: displayText,
-            fileName,
-            fileDataUrl,
-            iv: enc.iv,
-            ciphertext: enc.ciphertext,
-            isRead: false,
-            createdAt: new Date().toISOString(),
-            verified: true
-          }
-        ]);
+        if (!overrideTarget || selectedGroup?.id === targetGroup.id) {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: Date.now(),
+              packetId,
+              sender: user.username,
+              receiver: String(targetGroup.id),
+              seqNum,
+              kind: msgKind,
+              text: displayText,
+              fileName,
+              fileDataUrl,
+              iv: enc.iv,
+              ciphertext: enc.ciphertext,
+              isRead: false,
+              createdAt: new Date().toISOString(),
+              verified: true
+            }
+          ]);
+        }
       }
 
-      if (msgKind === 'text') setDraft('');
+      if (msgKind === 'text' && !overrideTarget) {
+        setDraft('');
+        setReplyTo(null);
+      }
     } catch (err: unknown) {
       setBannerError(err instanceof Error ? err.message : 'Encryption failed');
     } finally {
@@ -1642,13 +2253,45 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     }
   }
 
-  // 8A. Create E2EE Group
+  async function handleForwardToTarget(target: { contact?: RichContact; group?: GroupInfo }) {
+    if (!forwardMsg) return;
+    const msgToForward = forwardMsg;
+    setForwardMsg(null);
+
+    if (msgToForward.kind === 'file' && msgToForward.fileDataUrl) {
+      const envelope = JSON.stringify({
+        fileName: msgToForward.fileName || 'forwarded-file',
+        dataUrl: msgToForward.fileDataUrl,
+        caption: `↪ Forwarded: ${msgToForward.fileName || 'Attachment'}`
+      });
+      await sendEncryptedContent(
+        envelope,
+        'file',
+        msgToForward.fileName ?? undefined,
+        target
+      );
+    } else {
+      const parsed = parseQuotedEnvelope(msgToForward.text);
+      const fwdPayload = `CW_MSG::${JSON.stringify({
+        forwarded: true,
+        body: parsed.body
+      })}`;
+      await sendEncryptedContent(fwdPayload, 'text', undefined, target);
+    }
+    setInfoToast(
+      `Forwarded to ${
+        target.contact
+          ? target.contact.displayName || target.contact.username
+          : target.group?.name
+      }.`
+    );
+  }
+
   async function handleCreateGroup(e: React.FormEvent) {
     e.preventDefault();
     if (!newGroupName.trim()) return;
     setGroupActionBusy(true);
     setBannerError('');
-
     try {
       const groupAesKey = await generateAesKey();
       const memberPayloads: { username: string; wrappedGroupKey: string }[] = [
@@ -1657,7 +2300,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
           wrappedGroupKey: await wrapAesKeyWithRsa(groupAesKey, keys.rsaEncPub)
         }
       ];
-
       for (const picked of pickedMembers) {
         if (picked.rsaEncPub) {
           memberPayloads.push({
@@ -1666,7 +2308,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
           });
         }
       }
-
       const res = await fetch('/api/social/groups', {
         method: 'POST',
         headers: authHeaders(),
@@ -1679,10 +2320,8 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
           isSearchable: newGroupSearchable
         })
       });
-
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to create encrypted group');
-
       setShowGroupModal(false);
       setNewGroupName('');
       setNewGroupDesc('');
@@ -1702,7 +2341,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     }
   }
 
-  // 8B. Request to Join a Discovered Group
   async function handleRequestJoinGroup(groupItem: SearchGroupResult) {
     setGroupActionBusy(true);
     setBannerError('');
@@ -1713,7 +2351,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not send join request');
-
       setDiscoverGroups((prev) =>
         prev.map((g) => (g.id === groupItem.id ? { ...g, hasRequested: true } : g))
       );
@@ -1725,7 +2362,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     }
   }
 
-  // 8C. Add Member Later
   async function handleAddMemberToGroup(candidate: RichContact) {
     if (!selectedGroup) return;
     setGroupActionBusy(true);
@@ -1753,7 +2389,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not add member');
-
       setAddMemberQuery('');
       setAddMemberResults([]);
       setInfoToast(data.message || `Updated @${candidate.username}`);
@@ -1765,7 +2400,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     }
   }
 
-  // 8D. Approve Pending Join Request
   async function handleApproveRequest(reqItem: GroupJoinRequest) {
     if (!selectedGroup) return;
     setGroupActionBusy(true);
@@ -1786,7 +2420,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       );
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Approval failed');
-
       setInfoToast(`Approved @${reqItem.username} and shared E2EE key.`);
       await loadDirectory();
     } catch (err: unknown) {
@@ -1796,7 +2429,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     }
   }
 
-  // 8E. Reject Pending Join Request
   async function handleRejectRequest(targetUsername: string) {
     if (!selectedGroup) return;
     setGroupActionBusy(true);
@@ -1811,7 +2443,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     }
   }
 
-  // 8F. Promote / Demote Admin
   async function handleToggleRole(targetUsername: string, nextRole: 'admin' | 'member') {
     if (!selectedGroup) return;
     setGroupActionBusy(true);
@@ -1840,7 +2471,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     }
   }
 
-  // 8G. Remove Member or Leave Group
   async function handleRemoveOrLeave(targetUsername: string) {
     if (!selectedGroup) return;
     setGroupActionBusy(true);
@@ -1865,14 +2495,12 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     }
   }
 
-  // 8H. Destroy Group Permanently
   async function handleDestroyGroup() {
     if (!selectedGroup) return;
     const confirmed = window.confirm(
       `Permanently destroy "${selectedGroup.name}"? This deletes the group, all members, and all encrypted messages for everyone and cannot be undone.`
     );
     if (!confirmed) return;
-
     setGroupActionBusy(true);
     setBannerError('');
     try {
@@ -1882,7 +2510,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not destroy group');
-
       const oldName = selectedGroup.name;
       setSelectedGroup(null);
       setShowGroupInfo(false);
@@ -1895,7 +2522,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     }
   }
 
-  // 8I. Update Group Settings / Name / Description
   async function handleUpdateGroupSetting(patch: {
     name?: string;
     description?: string;
@@ -1925,12 +2551,10 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     }
   }
 
-  // 10. Ask @XongjogAI
   async function handleAskAi(e: React.FormEvent) {
     e.preventDefault();
     const prompt = aiPrompt.trim();
     if (!prompt || aiLoading) return;
-
     const userTurn: AiTurn = {
       id: `u-${Date.now()}`,
       role: 'user',
@@ -1940,7 +2564,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     setAiMessages((prev) => [...prev, userTurn]);
     setAiPrompt('');
     setAiLoading(true);
-
     try {
       const res = await fetch('/api/ai/chat', {
         method: 'POST',
@@ -1985,11 +2608,16 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     });
   };
 
+  const openConference = (conf: ActiveConferenceState) => {
+    setConfMinimized(false);
+    setActiveConference(conf);
+  };
+
   const startInstantConference = (callType: 'audio' | 'video') => {
     const code = generateConferenceCode();
     navigator.clipboard?.writeText(code).catch(() => {});
-    setInfoToast(`Conference code ${code} copied! Share it so up to 6 people can join.`);
-    setActiveConference({
+    setInfoToast(`Conference code ${code} copied! Share it so others can enter ${code} and join.`);
+    openConference({
       confId: `meet:${code.toLowerCase()}`,
       title: `Conference ${code}`,
       callType
@@ -1998,10 +2626,28 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
 
   const joinConferenceByCode = (callType: 'audio' | 'video') => {
     const clean = joinConfCode.trim().toUpperCase();
-    if (!clean) return;
-    setActiveConference({
-      confId: `meet:${clean.toLowerCase()}`,
-      title: `Conference ${clean}`,
+    const isValidFormat = /^XJG-\d{4}$/.test(clean);
+
+    if (!isValidFormat) {
+      setBannerError('Invalid code. Enter a valid 4-digit code like XJG-4821.');
+      return;
+    }
+
+    const normalizedId = `meet:${clean.toLowerCase()}`;
+    const matchedLive = liveConferences.find(
+      (conf) =>
+        conf.confId.toLowerCase() === normalizedId ||
+        conf.title.toUpperCase().includes(clean)
+    );
+
+    if (!matchedLive) {
+      setBannerError('Invalid code — no active conference found for that code.');
+      return;
+    }
+
+    openConference({
+      confId: matchedLive.confId,
+      title: matchedLive.title,
       callType
     });
     setJoinConfCode('');
@@ -2019,6 +2665,8 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     setChatSearchOpen(false);
     setChatSearchTerm('');
     setContextMenu(null);
+    setReplyTo(null);
+    setPinnedPacketIds([]);
     exitSelectionMode();
     setTab('chats');
     setSearchQuery('');
@@ -2045,6 +2693,8 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     setChatSearchOpen(false);
     setChatSearchTerm('');
     setContextMenu(null);
+    setReplyTo(null);
+    setPinnedPacketIds([]);
     exitSelectionMode();
     setEditingGroupMeta(false);
     setTab('groups');
@@ -2055,6 +2705,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     if (room.isPrivate && !room.hasAccess && !room.isAdmin) {
       setRoomPasskeyError('');
       setRoomPasskeyInput('');
+      setShowUnlockPasskey(false);
       setRoomPasskeyPrompt(room);
       return;
     }
@@ -2099,8 +2750,8 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
   const openMessageContextMenu = (e: React.MouseEvent, msg: DecryptedMessage) => {
     e.preventDefault();
     e.stopPropagation();
-    const menuWidth = 240;
-    const menuHeight = 290;
+    const menuWidth = 256;
+    const menuHeight = 460;
     const x = Math.min(e.clientX, window.innerWidth - menuWidth - 12);
     const y = Math.min(e.clientY, window.innerHeight - menuHeight - 12);
     setContextMenu({ msg, x: Math.max(12, x), y: Math.max(12, y) });
@@ -2116,6 +2767,12 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
   const subSurface = isDark
     ? 'bg-[#0E1111] border-[#252C2C]'
     : 'bg-[#FAF9F5] border-[#E7E7E1]';
+  const softBoxOutline = isDark
+    ? 'bg-[#131717] border-[#262E2E] text-zinc-300 hover:border-[#0B996E]/55 hover:text-white'
+    : 'bg-[#FAF9F5] border-[#E4E4DC] text-[#3F434A] hover:border-[#0B996E]/50 hover:text-[#1B1B1B]';
+  const activeBoxOutline = isDark
+    ? 'bg-[#0B996E]/20 border-[#0B996E]/60 text-white shadow-xs'
+    : 'bg-[#DCFCE7] border-[#86EFAC] text-[#065F46] shadow-xs';
   const borderClass = isDark ? 'border-[#242B2B]' : 'border-[#EAEAE4]';
   const textPrimary = isDark ? 'text-zinc-100' : 'text-[#1B1B1B]';
   const textMuted = isDark ? 'text-zinc-400' : 'text-[#64686E]';
@@ -2129,12 +2786,50 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     ? 'bg-[#1D2433] hover:bg-[#273147] text-indigo-300'
     : 'bg-[#EEF2FF] hover:bg-[#E0E7FF] text-[#3730A3]';
 
+  const activePinnedMsg = useMemo(
+    () => messages.find((m) => pinnedPacketIds.includes(m.packetId)) || null,
+    [messages, pinnedPacketIds]
+  );
+
+  const unseenStatusCount = useMemo(() => {
+    let localSeen: number[] = [];
+    try {
+      const raw = localStorage.getItem(`xongjog_seen_statuses_${user.username}`);
+      localSeen = raw ? JSON.parse(raw).map(Number) : [];
+    } catch {
+      localSeen = [];
+    }
+    return statuses.filter((s) => {
+      const item = s as StatusItem & { viewed_by_me?: boolean };
+      if (item.username === user.username) return false;
+      return !item.viewed_by_me && !localSeen.includes(Number(item.id));
+    }).length;
+  }, [statuses, user.username]);
+
   return (
     <div
       className={`h-[100dvh] w-full flex gap-0 md:gap-3 p-0 md:p-3 overflow-hidden select-none transition-colors duration-300 ${
         isDark ? 'bg-[#0E1111] text-zinc-100' : 'bg-[#F3F3EE] text-[#1B1B1B]'
       }`}
     >
+      {/* MOBILE / RESPONSIVE ERROR POP-UP TOAST */}
+      {bannerError && (
+        <div className="md:hidden fixed top-3 left-3 right-3 z-50 rounded-2xl bg-red-600 text-white px-4 py-3 shadow-2xl flex items-center justify-between gap-2 text-xs font-semibold">
+          <span className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span className="truncate">{bannerError}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setBannerError('')}
+            className="p-1 rounded-full hover:bg-white/15 cursor-pointer shrink-0"
+            aria-label="Close alert"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
       {/* 1. LEFT SIDEBAR */}
       <aside
         className={`${
@@ -2213,10 +2908,10 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
           </div>
         </div>
 
-        {/* 6-Tab Switcher (Chats | Groups | Rooms | Calls | Status | AI) */}
+        {/* 6-Tab Switcher */}
         {tab !== 'profile' && (
-          <div className="px-2.5 pt-3 pb-2 shrink-0">
-            <div className={`grid grid-cols-6 gap-1 p-1 rounded-xl border ${subSurface}`}>
+          <div className="px-3 pt-3 pb-2 shrink-0">
+            <div className="grid grid-cols-3 gap-2">
               {(
                 [
                   { id: 'chats', label: 'Chats', icon: MessageSquare, badge: totalUnread },
@@ -2228,7 +2923,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                   },
                   { id: 'rooms', label: 'Rooms', icon: Hash, badge: 0 },
                   { id: 'calls', label: 'Calls', icon: PhoneCall, badge: liveConferences.length },
-                  { id: 'statuses', label: 'Status', icon: CircleDot, badge: statuses.length },
+                  { id: 'statuses', label: 'Status', icon: CircleDot, badge: unseenStatusCount },
                   { id: 'ai', label: 'AI', icon: Sparkles, badge: 0 }
                 ] as const
               ).map(({ id, label, icon: Icon, badge }) => (
@@ -2236,22 +2931,25 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                   key={id}
                   type="button"
                   onClick={() => setTab(id)}
-                  title={label}
-                  className={`relative h-8 flex items-center justify-center gap-1 rounded-lg text-[10px] font-semibold transition cursor-pointer ${
-                    tab === id
-                      ? isDark
-                        ? 'bg-[#0B996E] text-white shadow-xs'
-                        : 'bg-[#DCFCE7] text-[#065F46]'
-                      : `${textMuted} hover:bg-black/5`
+                  className={`relative h-9 px-2.5 rounded-xl border flex items-center justify-center gap-1.5 text-xs font-semibold transition cursor-pointer ${
+                    tab === id ? activeBoxOutline : softBoxOutline
                   }`}
                 >
                   <Icon className="w-3.5 h-3.5 shrink-0" />
-                  <span className="hidden lg:inline">{label}</span>
-                  {badge > 0 && (
-                    <span className="absolute -top-1 -right-0.5 min-w-[15px] h-3.5 px-1 rounded-full bg-[#5B5CE6] text-white text-[9px] font-bold flex items-center justify-center">
-                      {badge > 99 ? '99+' : badge}
-                    </span>
-                  )}
+                  <span className="truncate">{label}</span>
+                  {badge > 0 &&
+                    (id === 'statuses' ? (
+                      <span
+                        aria-label="New status update"
+                        className={`absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-[#0B996E] ring-2 ${
+                          isDark ? 'ring-[#151919]' : 'ring-white'
+                        }`}
+                      />
+                    ) : (
+                      <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-[#0B996E] text-white text-[9px] font-bold flex items-center justify-center">
+                        {badge > 99 ? '99+' : badge}
+                      </span>
+                    ))}
                 </button>
               ))}
             </div>
@@ -2280,8 +2978,16 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                 onChange={handleAvatarUpload}
                 className="hidden"
               />
+              <input
+                ref={cameraAvatarInputRef}
+                type="file"
+                accept="image/*"
+                capture="environment"
+                onChange={handleAvatarUpload}
+                className="hidden"
+              />
               <div
-                onClick={() => avatarInputRef.current?.click()}
+                onClick={() => setShowPhotoSourceModal(true)}
                 className={`relative group w-28 h-28 rounded-3xl overflow-hidden border-2 border-[#0B996E]/35 flex items-center justify-center cursor-pointer shadow-sm ${
                   isDark ? 'bg-[#1D2626]' : 'bg-[#DCFCE7]'
                 }`}
@@ -2308,7 +3014,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
               <div className="mt-3 flex items-center gap-3">
                 <button
                   type="button"
-                  onClick={() => avatarInputRef.current?.click()}
+                  onClick={() => setShowPhotoSourceModal(true)}
                   className="text-xs font-semibold text-[#5B5CE6] hover:underline cursor-pointer"
                 >
                   Upload photo
@@ -2557,7 +3263,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
             )}
 
             <div className="flex-1 overflow-y-auto p-2 space-y-1">
-              {/* TAB 1: CHATS */}
               {tab === 'chats' &&
                 (filteredContacts.length === 0 ? (
                   <div className={`p-8 text-center text-xs ${textMuted}`}>
@@ -2570,6 +3275,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                     const active = selectedContact?.username === c.username;
                     const unread = unreadByUser[c.username] || 0;
                     const isTyping = typingPeer === c.username;
+                    const preview = lastMessageByPeer[c.username];
                     return (
                       <button
                         key={c.username}
@@ -2588,26 +3294,28 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                         {active && (
                           <span className="absolute left-0 top-2.5 bottom-2.5 w-1 rounded-r-full bg-[#0B996E]" />
                         )}
-                        <div
-                          className={`relative w-10 h-10 rounded-full overflow-hidden flex items-center justify-center font-bold text-sm shrink-0 ${
-                            active
-                              ? 'bg-[#0B996E] text-white'
-                              : isDark
-                              ? 'bg-[#1F2626] text-zinc-200'
-                              : 'bg-[#EFECE1] text-[#3B382D]'
-                          }`}
-                        >
-                          {c.avatarData ? (
-                            <img
-                              src={c.avatarData}
-                              alt=""
-                              className="w-full h-full object-cover"
-                            />
-                          ) : (
-                            (c.displayName || c.username).charAt(0).toUpperCase()
-                          )}
+                        <div className="relative w-10 h-10 shrink-0">
+                          <div
+                            className={`w-10 h-10 rounded-full overflow-hidden flex items-center justify-center font-bold text-sm ${
+                              active
+                                ? 'bg-[#0B996E] text-white'
+                                : isDark
+                                ? 'bg-[#1F2626] text-zinc-200'
+                                : 'bg-[#EFECE1] text-[#3B382D]'
+                            }`}
+                          >
+                            {c.avatarData ? (
+                              <img
+                                src={c.avatarData}
+                                alt=""
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              (c.displayName || c.username).charAt(0).toUpperCase()
+                            )}
+                          </div>
                           <span
-                            className={`absolute bottom-0 right-0 w-3 h-3 rounded-full border-2 ${
+                            className={`absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full border-2 ${
                               isDark ? 'border-[#151919]' : 'border-white'
                             } ${c.online ? 'bg-[#0B996E]' : 'bg-zinc-400'}`}
                           />
@@ -2618,7 +3326,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                               {c.displayName || c.username}
                             </span>
                             {unread > 0 && (
-                              <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-[#5B5CE6] text-white text-[10px] font-bold flex items-center justify-center shrink-0">
+                              <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-[#0B996E] text-white text-[10px] font-bold flex items-center justify-center shrink-0">
                                 {unread}
                               </span>
                             )}
@@ -2626,12 +3334,12 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                           <div className="text-[11px] truncate mt-0.5">
                             {isTyping ? (
                               <span className="text-[#0B996E] font-semibold">typing...</span>
-                            ) : c.bio ? (
-                              <span className={textMuted}>{c.bio}</span>
+                            ) : preview ? (
+                              <span className={textMuted}>{preview}</span>
+                            ) : !c.online ? (
+                              <span className={textMuted}>Offline</span>
                             ) : (
-                              <span className={`font-mono ${textMuted}`}>
-                                @{c.username} • {c.online ? 'Online' : 'Offline'}
-                              </span>
+                              <span className={textMuted}>New chat</span>
                             )}
                           </div>
                         </div>
@@ -2640,7 +3348,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                   })
                 ))}
 
-              {/* TAB 2: GROUPS */}
               {tab === 'groups' && (
                 <div className="space-y-3 p-1">
                   {filteredMyGroups.length === 0 && discoverGroups.length === 0 ? (
@@ -2754,10 +3461,8 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                 </div>
               )}
 
-              {/* TAB 3: PUBLIC & PRIVATE PASSKEY ROOMS */}
               {tab === 'rooms' && (
                 <div className="space-y-2.5 p-1">
-                  {/* Search Public & Private Rooms */}
                   <div className="relative">
                     <Search
                       className={`w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 ${textMuted}`}
@@ -2771,7 +3476,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                     />
                   </div>
 
-                  {/* Create Room Toggle */}
                   <button
                     type="button"
                     onClick={() => setShowCreateRoom((v) => !v)}
@@ -2835,15 +3539,29 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                         </button>
                       </div>
                       {newRoomPrivate && (
-                        <input
-                          type="password"
-                          required
-                          minLength={3}
-                          value={newRoomPasskey}
-                          onChange={(e) => setNewRoomPasskey(e.target.value)}
-                          placeholder="Set Room Passkey (min 3 chars)"
-                          className={`w-full h-9 px-3 rounded-xl border text-xs focus:outline-none focus:border-[#5B5CE6] ${cardSurface} ${textPrimary}`}
-                        />
+                        <div className="relative">
+                          <input
+                            type={showNewRoomKey ? 'text' : 'password'}
+                            required
+                            minLength={3}
+                            value={newRoomPasskey}
+                            onChange={(e) => setNewRoomPasskey(e.target.value)}
+                            placeholder="Set Room Passkey (min 3 chars)"
+                            className={`w-full h-9 pl-3 pr-9 rounded-xl border text-xs focus:outline-none focus:border-[#5B5CE6] ${cardSurface} ${textPrimary}`}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowNewRoomKey((v) => !v)}
+                            title={showNewRoomKey ? 'Hide passkey' : 'Show passkey'}
+                            className={`absolute right-2.5 top-1/2 -translate-y-1/2 cursor-pointer ${textMuted} hover:text-[#5B5CE6]`}
+                          >
+                            {showNewRoomKey ? (
+                              <EyeOff className="w-4 h-4" />
+                            ) : (
+                              <Eye className="w-4 h-4" />
+                            )}
+                          </button>
+                        </div>
                       )}
                       <button
                         type="submit"
@@ -2854,7 +3572,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                     </form>
                   )}
 
-                  {/* Search Results (includes hidden Private rooms to unlock with passkey) */}
                   {roomSearchQuery.trim() && (
                     <div className="space-y-1.5">
                       <div className="px-2 text-[10px] uppercase tracking-wider font-semibold text-[#5B5CE6]">
@@ -2894,68 +3611,72 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                     </div>
                   )}
 
-                  {/* Direct Public Rooms + Your Unlocked Private Rooms */}
                   <div className="space-y-1.5">
                     <div
                       className={`px-2 text-[10px] uppercase tracking-wider font-semibold ${textMuted}`}
                     >
                       Live Rooms ({liveRooms.length})
                     </div>
-                    {liveRooms.map((r) => (
-                      <button
-                        key={r.id}
-                        type="button"
-                        onClick={() => handleSelectRoom(r)}
-                        className={`w-full p-2.5 rounded-xl border text-left flex items-center justify-between gap-2 cursor-pointer transition ${
-                          selectedRoomId === r.id
-                            ? isDark
-                              ? 'bg-[#0B996E]/20 border-[#0B996E]/40'
-                              : 'bg-[#DCFCE7]/85 border-[#B9F2CC]'
-                            : subSurface
-                        }`}
-                      >
-                        <div className="min-w-0">
-                          <div
-                            className={`font-semibold text-sm truncate flex items-center gap-1.5 ${textPrimary}`}
-                          >
-                            {r.isPrivate ? (
-                              <Lock className="w-3.5 h-3.5 text-[#5B5CE6] shrink-0" />
-                            ) : (
-                              <Hash className="w-3.5 h-3.5 text-[#0B996E] shrink-0" />
-                            )}
-                            <span className="truncate">{r.name}</span>
-                            {r.locked && (
-                              <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-600 font-bold">
-                                Locked
+                    {liveRooms.length === 0 ? (
+                      <p className={`p-5 text-center text-xs ${textMuted}`}>
+                        No public rooms yet. Create one above or search for a private room.
+                      </p>
+                    ) : (
+                      liveRooms.map((r) => (
+                        <button
+                          key={r.id}
+                          type="button"
+                          onClick={() => handleSelectRoom(r)}
+                          className={`w-full p-2.5 rounded-xl border text-left flex items-center justify-between gap-2 cursor-pointer transition ${
+                            selectedRoomId === r.id
+                              ? isDark
+                                ? 'bg-[#0B996E]/20 border-[#0B996E]/40'
+                                : 'bg-[#DCFCE7]/85 border-[#B9F2CC]'
+                              : subSurface
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div
+                              className={`font-semibold text-sm truncate flex items-center gap-1.5 ${textPrimary}`}
+                            >
+                              {r.isPrivate ? (
+                                <Lock className="w-3.5 h-3.5 text-[#5B5CE6] shrink-0" />
+                              ) : (
+                                <Hash className="w-3.5 h-3.5 text-[#0B996E] shrink-0" />
+                              )}
+                              <span className="truncate">{r.name}</span>
+                              {r.locked && (
+                                <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-600 font-bold">
+                                  Locked
+                                </span>
+                              )}
+                            </div>
+                            <div className={`text-[11px] truncate ${textMuted}`}>{r.topic}</div>
+                          </div>
+                          <div className="flex flex-col items-end gap-1 shrink-0">
+                            {r.callCount > 0 && (
+                              <span className="px-2 py-0.5 rounded-full bg-emerald-600 text-white text-[10px] font-bold">
+                                {r.callCount}/50 live
                               </span>
                             )}
+                            {r.isAdmin && (
+                              <span className="text-[9px] font-semibold text-[#0B996E]">Admin</span>
+                            )}
                           </div>
-                          <div className={`text-[11px] truncate ${textMuted}`}>{r.topic}</div>
-                        </div>
-                        <div className="flex flex-col items-end gap-1 shrink-0">
-                          {r.callCount > 0 && (
-                            <span className="px-2 py-0.5 rounded-full bg-emerald-600 text-white text-[10px] font-bold">
-                              {r.callCount}/6 live
-                            </span>
-                          )}
-                          {r.isAdmin && (
-                            <span className="text-[9px] font-semibold text-[#0B996E]">Admin</span>
-                          )}
-                        </div>
-                      </button>
-                    ))}
+                        </button>
+                      ))
+                    )}
                   </div>
                 </div>
               )}
 
-              {/* TAB 4: DEDICATED CALLS HUB (1-on-1 + 6-Person Conferences) */}
+              {/* TAB 4: DEDICATED CALLS HUB */}
               {tab === 'calls' && (
                 <div className="space-y-3 p-1">
-                  {/* Instant 6-Person Conference Card */}
                   <div className={`p-3.5 rounded-2xl border space-y-2.5 ${subSurface}`}>
                     <div className="flex items-center justify-between">
                       <span className={`text-xs font-bold flex items-center gap-1.5 ${textPrimary}`}>
-                        <Users className="w-4 h-4 text-[#0B996E]" /> Instant Conference (Up to 6)
+                        <Users className="w-4 h-4 text-[#0B996E]" /> Instant Conference (Up to 50)
                       </span>
                       <span className="text-[10px] font-mono text-[#0B996E] font-semibold">
                         WebRTC
@@ -3004,9 +3725,13 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                         <Video className="w-3.5 h-3.5" />
                       </button>
                     </div>
+                    {bannerError && bannerError.toLowerCase().includes('invalid code') && (
+                      <p className="text-[11px] font-medium text-red-600 pt-0.5">
+                        {bannerError}
+                      </p>
+                    )}
                   </div>
 
-                  {/* Active Live Conferences */}
                   {liveConferences.length > 0 && (
                     <div className="space-y-1.5">
                       <div className="px-2 text-[10px] uppercase tracking-wider font-semibold text-[#0B996E]">
@@ -3022,13 +3747,13 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                               {conf.title}
                             </div>
                             <div className={`text-[10px] truncate ${textMuted}`}>
-                              {conf.count}/{conf.max} live • {conf.participants.join(', ')}
+                              {conf.count}/{conf.max || 50} live • {conf.participants.join(', ')}
                             </div>
                           </div>
                           <button
                             type="button"
                             onClick={() =>
-                              setActiveConference({
+                              openConference({
                                 confId: conf.confId,
                                 title: conf.title,
                                 callType: conf.callType
@@ -3043,7 +3768,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                     </div>
                   )}
 
-                  {/* Quick 1-on-1 Calls for Every Contact */}
                   <div className="space-y-1.5">
                     <div
                       className={`px-2 text-[10px] uppercase tracking-wider font-semibold ${textMuted}`}
@@ -3061,22 +3785,24 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                           className={`p-2.5 rounded-xl border flex items-center justify-between gap-2 ${subSurface}`}
                         >
                           <div className="flex items-center gap-2.5 min-w-0">
-                            <div
-                              className={`relative w-9 h-9 rounded-full overflow-hidden flex items-center justify-center font-bold text-xs shrink-0 ${
-                                isDark
-                                  ? 'bg-[#1F2626] text-zinc-200'
-                                  : 'bg-[#EFECE1] text-[#3B382D]'
-                              }`}
-                            >
-                              {c.avatarData ? (
-                                <img
-                                  src={c.avatarData}
-                                  alt=""
-                                  className="w-full h-full object-cover"
-                                />
-                              ) : (
-                                (c.displayName || c.username).charAt(0).toUpperCase()
-                              )}
+                            <div className="relative w-9 h-9 shrink-0">
+                              <div
+                                className={`w-9 h-9 rounded-full overflow-hidden flex items-center justify-center font-bold text-xs ${
+                                  isDark
+                                    ? 'bg-[#1F2626] text-zinc-200'
+                                    : 'bg-[#EFECE1] text-[#3B382D]'
+                                }`}
+                              >
+                                {c.avatarData ? (
+                                  <img
+                                    src={c.avatarData}
+                                    alt=""
+                                    className="w-full h-full object-cover"
+                                  />
+                                ) : (
+                                  (c.displayName || c.username).charAt(0).toUpperCase()
+                                )}
+                              </div>
                               <span
                                 className={`absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full border-2 ${
                                   isDark ? 'border-[#0E1111]' : 'border-[#FAF9F5]'
@@ -3118,7 +3844,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                 </div>
               )}
 
-              {/* TAB 5: STATUSES */}
               {tab === 'statuses' && (
                 <StatusSection
                   statuses={statuses}
@@ -3129,14 +3854,13 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                   onScreenshotDetected={(ownerUsername) => {
                     socketRef.current?.emit('screenshot_alert', {
                       chatType: 'direct',
-                      target: ownerUsername,
+                      target: ownerUsername.toLowerCase(),
                       action: 'attempted to screenshot your protected story'
                     });
                   }}
                 />
               )}
 
-              {/* TAB 6: AI */}
               {tab === 'ai' && (
                 <div
                   className={`p-4 rounded-2xl border text-xs space-y-2.5 ${subSurface} ${textMuted}`}
@@ -3244,7 +3968,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
           </div>
         )}
 
-        {/* VIEW A: @XONGJOGAI */}
         {tab === 'ai' ? (
           <>
             <header
@@ -3316,7 +4039,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
             </form>
           </>
         ) : selectedRoomId ? (
-          /* VIEW B1: PUBLIC OR PRIVATE PASSKEY-PROTECTED LIVE ROOM */
           <div className="relative flex-1 flex min-h-0">
             <div className="flex-1 flex flex-col min-w-0">
               <header
@@ -3352,7 +4074,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                     </h2>
                     <p className={`text-[11px] truncate ${textMuted}`}>
                       {activeRoomMeta?.isPrivate ? 'Private Passkey Room' : 'Public Live Room'} •{' '}
-                      {activeRoomMeta?.memberCount || 1} members • Voice &amp; Video (up to 6)
+                      {activeRoomMeta?.memberCount || 1} members • Voice &amp; Video (up to 50)
                     </p>
                   </div>
                 </div>
@@ -3361,7 +4083,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                   <button
                     type="button"
                     onClick={() =>
-                      setActiveConference({
+                      openConference({
                         confId: `room:${selectedRoomId}`,
                         title: `#${selectedRoomId} Voice Lounge`,
                         callType: 'audio'
@@ -3375,7 +4097,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                   <button
                     type="button"
                     onClick={() =>
-                      setActiveConference({
+                      openConference({
                         confId: `room:${selectedRoomId}`,
                         title: `#${selectedRoomId} Video Lounge`,
                         callType: 'video'
@@ -3385,6 +4107,20 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                   >
                     <Video className="w-3.5 h-3.5" />
                     <span className="hidden sm:inline">Video</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openReportModal({
+                        targetType: 'room',
+                        targetId: selectedRoomId,
+                        targetLabel: `#${selectedRoomId}`
+                      })
+                    }
+                    title="Report Room"
+                    className={`w-9 h-9 rounded-full border flex items-center justify-center cursor-pointer text-red-500 hover:bg-red-500/10 ${iconBtn}`}
+                  >
+                    <Flag className="w-3.5 h-3.5" />
                   </button>
                   {activeRoomMeta?.isAdmin && (
                     <button
@@ -3479,7 +4215,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
               </form>
             </div>
 
-            {/* ROOM ADMIN CONTROL DRAWER */}
             {showRoomAdmin && activeRoomMeta?.isAdmin && (
               <aside
                 className={`fixed inset-0 z-30 lg:static lg:w-76 border-l flex flex-col shrink-0 overflow-y-auto ${cardSurface}`}
@@ -3538,16 +4273,31 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                         passkey: adminNewPasskey.trim()
                       });
                       setAdminNewPasskey('');
+                      setShowAdminPasskey(false);
                     }}
                     className="space-y-2 pt-1"
                   >
-                    <input
-                      type="password"
-                      value={adminNewPasskey}
-                      onChange={(e) => setAdminNewPasskey(e.target.value)}
-                      placeholder="New passkey (min 3 chars)"
-                      className={`w-full h-9 px-3 rounded-xl border text-xs focus:outline-none focus:border-[#5B5CE6] ${subSurface} ${textPrimary}`}
-                    />
+                    <div className="relative">
+                      <input
+                        type={showAdminPasskey ? 'text' : 'password'}
+                        value={adminNewPasskey}
+                        onChange={(e) => setAdminNewPasskey(e.target.value)}
+                        placeholder="New passkey (min 3 chars)"
+                        className={`w-full h-9 pl-3 pr-9 rounded-xl border text-xs focus:outline-none focus:border-[#5B5CE6] ${subSurface} ${textPrimary}`}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowAdminPasskey((v) => !v)}
+                        title={showAdminPasskey ? 'Hide passkey' : 'Show passkey'}
+                        className={`absolute right-2.5 top-1/2 -translate-y-1/2 cursor-pointer ${textMuted} hover:text-[#5B5CE6]`}
+                      >
+                        {showAdminPasskey ? (
+                          <EyeOff className="w-4 h-4" />
+                        ) : (
+                          <Eye className="w-4 h-4" />
+                        )}
+                      </button>
+                    </div>
                     <div className="grid grid-cols-2 gap-1.5">
                       <button
                         type="submit"
@@ -3626,7 +4376,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
             )}
           </div>
         ) : selectedContact || selectedGroup ? (
-          /* VIEW B2: DIRECT OR GROUP E2EE CONVERSATION */
           <div className="relative flex-1 flex min-h-0">
             <div className="flex-1 flex flex-col min-w-0">
               <header
@@ -3767,31 +4516,39 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                         <button
                           type="button"
                           onClick={() =>
-                            setActiveConference({
-                              confId: `group:${selectedGroup.id}`,
-                              title: `${selectedGroup.name} — Voice`,
-                              callType: 'audio'
+                            openConference({
+                              confId: `group-audio:${selectedGroup.id}`,
+                              title: `${selectedGroup.name} — Voice Chat`,
+                              callType: 'audio',
+                              unlimited: true
                             })
                           }
-                          title="Group Voice Conference (up to 6)"
-                          className={`w-9 h-9 rounded-full border flex items-center justify-center cursor-pointer ${iconBtn}`}
+                          title="Start or Join Unlimited Group Voice Chat"
+                          className="h-9 px-3 rounded-full bg-[#DCFCE7] hover:bg-[#0B996E] text-[#065F46] hover:text-white border border-[#B9F2CC] text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition"
                         >
-                          <Phone className="w-4 h-4" />
+                          <AudioLines className="w-4 h-4" />
+                          <span className="hidden sm:inline">
+                            {groupVoiceState &&
+                            groupVoiceState.groupId === selectedGroup.id &&
+                            groupVoiceState.count > 0
+                              ? `Join Voice (${groupVoiceState.count})`
+                              : 'Voice Chat'}
+                          </span>
                         </button>
                         <button
                           type="button"
                           onClick={() =>
-                            setActiveConference({
+                            openConference({
                               confId: `group:${selectedGroup.id}`,
                               title: `${selectedGroup.name} — Video`,
                               callType: 'video'
                             })
                           }
-                          title="Group Video Conference (up to 6)"
+                          title="Group Video Conference (up to 50)"
                           className={`h-9 px-3 rounded-full text-xs font-semibold flex items-center gap-1.5 cursor-pointer ${primaryPillBtn}`}
                         >
                           <Video className="w-4 h-4" />
-                          <span className="hidden lg:inline">Meet (6)</span>
+                          <span className="hidden lg:inline">Meet (50)</span>
                         </button>
                         <button
                           type="button"
@@ -3816,6 +4573,56 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                 </div>
               </header>
 
+              {activePinnedMsg && (
+                <div
+                  className={`px-4 py-2 border-b flex items-center justify-between gap-2 text-xs ${subSurface} ${borderClass}`}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Pin className="w-3.5 h-3.5 text-[#0B996E] shrink-0" />
+                    <span className="font-semibold text-[#0B996E] shrink-0">Pinned:</span>
+                    <span className="truncate">
+                      {parseQuotedEnvelope(activePinnedMsg.text).body}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => togglePinMessage(activePinnedMsg.packetId)}
+                    className="text-[11px] opacity-70 hover:opacity-100 cursor-pointer shrink-0"
+                  >
+                    Unpin
+                  </button>
+                </div>
+              )}
+
+              {selectedGroup &&
+                groupVoiceState &&
+                groupVoiceState.groupId === selectedGroup.id &&
+                groupVoiceState.count > 0 && (
+                  <div className="px-4 py-2 bg-[#0B996E]/15 border-b border-[#0B996E]/30 flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2 min-w-0 text-xs">
+                      <AudioLines className="w-4 h-4 text-[#0B996E] animate-pulse shrink-0" />
+                      <span className="font-semibold text-[#0B996E] truncate">
+                        Voice chat active ({groupVoiceState.count} in call):{' '}
+                        {groupVoiceState.participants.map((p) => p.displayName).join(', ')}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openConference({
+                          confId: `group-audio:${selectedGroup.id}`,
+                          title: `${selectedGroup.name} — Voice Chat`,
+                          callType: 'audio',
+                          unlimited: true
+                        })
+                      }
+                      className="px-3.5 py-1 rounded-full bg-[#0B996E] hover:bg-[#087F5B] text-white text-xs font-bold cursor-pointer shrink-0"
+                    >
+                      Join
+                    </button>
+                  </div>
+                )}
+
               {chatSearchOpen && (
                 <div
                   className={`px-4 sm:px-5 py-2.5 border-b flex items-center gap-2 ${subSurface} ${borderClass}`}
@@ -3837,9 +4644,8 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                 </div>
               )}
 
-              {/* Messages Feed */}
               <div
-                className="flex-1 overflow-y-auto px-3 sm:px-6 md:px-10 py-5 space-y-2"
+                className="flex-1 overflow-y-auto px-3 sm:px-6 md:px-10 py-5 space-y-2.5"
                 style={canvasStyle}
               >
                 <div className="flex justify-center mb-4">
@@ -3852,7 +4658,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                   >
                     <Lock className="w-3 h-3 text-[#0B996E] shrink-0" />
                     <span>
-                      Zero-Knowledge Session • Right-click any message to translate or delete
+                      Zero-Knowledge Session • Right-click or tap ⋮ on any message to react, reply, forward, or translate
                     </span>
                   </div>
                 </div>
@@ -3860,11 +4666,20 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                 {displayedMessages.map((msg) => {
                   const isMine = msg.sender === user.username;
                   const isAlert = msg.kind === 'alert' || !msg.verified;
+                  const viewOnceMeta = parseViewOnceMetadata(msg);
+                  const isDocFile = msg.kind === 'file' && msg.text.startsWith('CW_DOC::');
                   const isImage =
+                    !viewOnceMeta &&
+                    !isDocFile &&
                     msg.kind === 'file' &&
                     Boolean(msg.fileDataUrl?.startsWith('data:image/'));
                   const isSelected = selectedPacketIds.includes(msg.packetId);
                   const tr = translations[msg.packetId];
+                  const envelope = parseQuotedEnvelope(msg.text);
+                  const msgReactions = reactionsByPacket[msg.packetId] || {};
+                  const reactionEntries = Object.entries(msgReactions);
+                  const isStarred = starredPacketIds.includes(msg.packetId);
+                  const isPinned = pinnedPacketIds.includes(msg.packetId);
 
                   return (
                     <div
@@ -3912,240 +4727,380 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                           <button
                             type="button"
                             onClick={(e) => openMessageContextMenu(e, msg)}
-                            title="Message options (Translate / Select / Delete)"
+                            title="Message options"
                             className={`opacity-0 group-hover:opacity-100 focus:opacity-100 p-1.5 rounded-full transition cursor-pointer ${textMuted} hover:bg-black/5`}
                           >
                             <MoreVertical className="w-3.5 h-3.5" />
                           </button>
                         )}
 
-                        <div
-                          className={`max-w-[82%] md:max-w-[62%] rounded-2xl px-4 py-2.5 text-sm shadow-[0_1px_4px_rgba(27,27,27,0.05)] select-text ${
-                            isAlert
-                              ? 'bg-red-50 border border-red-300 text-red-800'
-                              : isMine
-                              ? 'bg-[#0B996E] text-white rounded-br-sm'
-                              : isDark
-                              ? 'bg-[#1A2020] border border-[#283030] text-zinc-100 rounded-bl-sm'
-                              : 'bg-white border border-[#E7E7E1] text-[#1B1B1B] rounded-bl-sm'
-                          }`}
-                        >
-                          {selectedGroup && !isMine && (
-                            <div className="text-[11px] font-mono text-[#0B996E] font-semibold mb-1">
-                              @{msg.sender}
-                            </div>
-                          )}
-
-                          {isImage && msg.fileDataUrl ? (
-                            <div className="space-y-1.5">
-                              <img
-                                src={msg.fileDataUrl}
-                                alt={msg.fileName || 'Encrypted image'}
-                                onClick={(e) => {
-                                  if (selectionMode) return;
-                                  e.stopPropagation();
-                                  if (!isMine) {
-                                    socketRef.current?.emit('screenshot_alert', {
-                                      chatType: selectedGroup ? 'group' : 'direct',
-                                      target: selectedGroup
-                                        ? String(selectedGroup.id)
-                                        : selectedContact?.username,
-                                      action: 'opened/captured your photo'
-                                    });
-                                  }
-                                }}
-                                className="max-h-72 rounded-xl object-cover cursor-pointer"
-                              />
-                              {msg.fileName && (
-                                <div className="text-xs opacity-80">{msg.fileName}</div>
-                              )}
-                            </div>
-                          ) : msg.kind === 'file' &&
-                            msg.fileDataUrl?.startsWith('data:video/') ? (
-                            <video
-                              src={msg.fileDataUrl}
-                              controls
-                              className="max-h-72 rounded-xl bg-black"
-                            />
-                          ) : msg.kind === 'file' &&
-                            msg.fileDataUrl?.startsWith('data:audio/') ? (
-                            <div className="space-y-1">
-                              <audio src={msg.fileDataUrl} controls className="max-w-full h-9" />
-                              <div className="text-[10px] opacity-75">
-                                {msg.fileName || 'Voice Note'}
+                        <div className="relative max-w-[82%] md:max-w-[62%]">
+                          <div
+                            className={`rounded-2xl px-4 py-2.5 text-sm shadow-[0_1px_4px_rgba(27,27,27,0.05)] select-text ${
+                              isAlert
+                                ? 'bg-red-50 border border-red-300 text-red-800'
+                                : isMine
+                                ? 'bg-[#0B996E] text-white rounded-br-sm'
+                                : isDark
+                                ? 'bg-[#1A2020] border border-[#283030] text-zinc-100 rounded-bl-sm'
+                                : 'bg-white border border-[#E7E7E1] text-[#1B1B1B] rounded-bl-sm'
+                            }`}
+                          >
+                            {selectedGroup && !isMine && (
+                              <div className="text-[11px] font-mono text-[#0B996E] font-semibold mb-1">
+                                @{msg.sender}
                               </div>
-                            </div>
-                          ) : msg.kind === 'file' && msg.fileDataUrl ? (
-                            <a
-                              href={msg.fileDataUrl}
-                              download={msg.fileName || 'encrypted-file'}
-                              className={`flex items-center gap-2 py-0.5 underline font-medium ${
-                                isMine ? 'text-emerald-100' : 'text-[#5B5CE6]'
-                              }`}
-                            >
-                              <FileText className="w-4 h-4 shrink-0" />
-                              <span>{msg.fileName || 'Download attachment'}</span>
-                            </a>
-                          ) : msg.text.startsWith('CW_RICH::') ? (
-                            (() => {
-                              try {
-                                const rich = JSON.parse(msg.text.slice(9));
-                                if (rich.type === 'gif') {
-                                  return (
-                                    <img
-                                      src={rich.url}
-                                      alt={rich.title || 'GIF'}
-                                      className="max-h-56 rounded-xl object-cover"
-                                    />
-                                  );
-                                }
-                                if (rich.type === 'sticker') {
-                                  return (
-                                    <img
-                                      src={rich.dataUrl}
-                                      alt="Sticker"
-                                      className="w-32 h-32 object-contain"
-                                    />
-                                  );
-                                }
-                                if (rich.type === 'emote') {
-                                  return (
-                                    <div
-                                      className={`px-4 py-2.5 rounded-xl bg-gradient-to-r ${rich.bg} text-white font-extrabold text-sm flex items-center gap-2`}
-                                    >
-                                      <span className="text-2xl">{rich.emoji}</span>
-                                      <span>{rich.label}</span>
-                                    </div>
-                                  );
-                                }
-                                if (rich.type === 'poll') {
-                                  return (
-                                    <div className="space-y-2 min-w-[200px]">
-                                      <div className="font-bold text-sm">📊 {rich.question}</div>
-                                      <div className="space-y-1">
-                                        {(rich.options as string[]).map((opt, idx) => (
-                                          <button
-                                            key={idx}
-                                            type="button"
-                                            onClick={() =>
-                                              sendEncryptedContent(
-                                                `Voted "${opt}" on poll: ${rich.question}`,
-                                                'text'
-                                              )
-                                            }
-                                            className="w-full text-left px-3 py-1.5 rounded-lg bg-black/10 hover:bg-black/20 text-xs cursor-pointer transition"
-                                          >
-                                            - {opt}
-                                          </button>
-                                        ))}
-                                      </div>
-                                    </div>
-                                  );
-                                }
-                                if (rich.type === 'event') {
-                                  return (
-                                    <div className="space-y-1 min-w-[200px]">
-                                      <div className="font-bold text-sm">📅 {rich.title}</div>
-                                      {rich.date && (
-                                        <div className="text-xs opacity-85">
-                                          {new Date(rich.date).toLocaleString()}
-                                        </div>
-                                      )}
-                                      {rich.location && (
-                                        <div className="text-xs opacity-75">
-                                          📍 {rich.location}
-                                        </div>
-                                      )}
-                                    </div>
-                                  );
-                                }
-                                if (rich.type === 'contact') {
-                                  return (
-                                    <div className="space-y-1 min-w-[180px]">
-                                      <div className="text-[10px] uppercase tracking-wider opacity-70">
-                                        Shared Contact
-                                      </div>
-                                      <div className="font-bold text-sm">{rich.displayName}</div>
-                                      <div className="text-xs font-mono opacity-85">
-                                        @{rich.username}
-                                      </div>
-                                    </div>
-                                  );
-                                }
-                              } catch {
-                                // Fallback
-                              }
-                              return <p>{msg.text}</p>;
-                            })()
-                          ) : (
-                            <p className="whitespace-pre-wrap break-words leading-relaxed">
-                              {msg.text}
-                            </p>
-                          )}
+                            )}
 
-                          {tr && (
-                            <div
-                              className={`mt-2 pt-2 border-t text-xs space-y-1 ${
-                                isMine
-                                  ? 'border-white/25'
-                                  : isDark
-                                  ? 'border-[#2E3838]'
-                                  : 'border-[#EAEAE4]'
-                              }`}
-                            >
-                              <div className="flex items-center justify-between gap-2 text-[10px] opacity-85">
-                                <span className="flex items-center gap-1 font-semibold">
-                                  <Languages className="w-3 h-3" />
-                                  {tr.loading
-                                    ? `Translating to ${tr.targetLang}...`
-                                    : `${tr.detectedLang ? `${tr.detectedLang} → ` : ''}${tr.targetLang} • Private`}
+                            {envelope.forwarded && (
+                              <div className="text-[10px] italic opacity-80 flex items-center gap-1 mb-1">
+                                <Forward className="w-3 h-3" /> Forwarded
+                              </div>
+                            )}
+
+                            {envelope.replyTo && (
+                              <div
+                                className={`mb-1.5 px-2.5 py-1.5 rounded-xl border-l-3 text-xs ${
+                                  isMine
+                                    ? 'bg-black/15 border-white/80 text-white'
+                                    : isDark
+                                    ? 'bg-black/30 border-[#0B996E] text-zinc-200'
+                                    : 'bg-[#FAF9F5] border-[#0B996E] text-[#1B1B1B]'
+                                }`}
+                              >
+                                <div className="font-semibold text-[10px] opacity-90">
+                                  @{envelope.replyTo.sender}
+                                </div>
+                                <div className="truncate opacity-80">{envelope.replyTo.preview}</div>
+                              </div>
+                            )}
+
+                            {viewOnceMeta ? (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (selectionMode) return;
+                                  setViewOnceSession({
+                                    msg,
+                                    meta: viewOnceMeta,
+                                    remainingSec: viewOnceMeta.viewDurationSec,
+                                    blurred: false
+                                  });
+                                }}
+                                className={`w-full py-2 px-3 rounded-xl flex items-center gap-2.5 text-left cursor-pointer transition ${
+                                  isMine
+                                    ? 'bg-black/20 hover:bg-black/30 text-white'
+                                    : 'bg-[#0B996E]/15 hover:bg-[#0B996E]/25 text-[#0B996E]'
+                                }`}
+                              >
+                                <span className="w-7 h-7 rounded-full border-2 border-dashed border-current flex items-center justify-center text-[11px] font-black shrink-0">
+                                  1×
                                 </span>
-                                {!tr.loading && (
+                                <div className="min-w-0 flex-1">
+                                  <div className="font-bold text-xs flex items-center gap-1">
+                                    <Flame className="w-3.5 h-3.5" />
+                                    {viewOnceMeta.mediaKind === 'video'
+                                      ? 'View-Once Video'
+                                      : viewOnceMeta.mediaKind === 'audio'
+                                      ? 'View-Once Voice / Audio'
+                                      : 'View-Once Photo'}
+                                  </div>
+                                  <div className="text-[10px] opacity-80">
+                                    {isMine
+                                      ? 'Sent as 1× self-destructing media'
+                                      : viewOnceMeta.viewDurationSec > 0
+                                      ? `Tap to view (${viewOnceMeta.viewDurationSec}s timer • auto-deletes)`
+                                      : 'Tap to open once (auto-deletes after viewing)'}
+                                  </div>
+                                </div>
+                              </button>
+                            ) : isImage && msg.fileDataUrl ? (
+                              <div className="space-y-1.5">
+                                <div className="relative group/img">
+                                  <img
+                                    src={msg.fileDataUrl}
+                                    alt={msg.fileName || 'Encrypted image'}
+                                    className="max-h-72 rounded-xl object-cover"
+                                  />
                                   <button
                                     type="button"
                                     onClick={(e) => {
                                       e.stopPropagation();
-                                      setTranslations((prev) => {
-                                        const next = { ...prev };
-                                        delete next[msg.packetId];
-                                        return next;
-                                      });
+                                      triggerFileDownload(msg.fileDataUrl!, msg.fileName);
                                     }}
-                                    className="hover:opacity-100 opacity-70 cursor-pointer"
-                                    title="Hide translation"
+                                    title="Download photo"
+                                    className="absolute bottom-2 right-2 p-2 rounded-full bg-black/65 hover:bg-black/85 text-white cursor-pointer transition"
                                   >
-                                    <X className="w-3 h-3" />
+                                    <Download className="w-3.5 h-3.5" />
                                   </button>
+                                </div>
+                                {msg.fileName && (
+                                  <div className="text-xs opacity-80">{msg.fileName}</div>
                                 )}
                               </div>
-                              {tr.loading ? (
-                                <div className="flex items-center gap-1.5 opacity-80">
-                                  <Loader2 className="w-3 h-3 animate-spin" /> Translating...
+                            ) : !isDocFile &&
+                              msg.kind === 'file' &&
+                              msg.fileDataUrl?.startsWith('data:video/') ? (
+                              <div className="space-y-1.5">
+                                <video
+                                  src={msg.fileDataUrl}
+                                  controls
+                                  className="max-h-72 rounded-xl bg-black"
+                                />
+                                <div className="flex items-center justify-between gap-2 text-xs">
+                                  <span className="truncate opacity-80">
+                                    {msg.fileName || 'Video'}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      triggerFileDownload(msg.fileDataUrl!, msg.fileName)
+                                    }
+                                    className="inline-flex items-center gap-1 underline font-medium cursor-pointer shrink-0"
+                                  >
+                                    <Download className="w-3.5 h-3.5" /> Save
+                                  </button>
                                 </div>
-                              ) : (
-                                <p className="whitespace-pre-wrap break-words leading-relaxed font-medium">
-                                  {tr.text}
-                                </p>
+                              </div>
+                            ) : !isDocFile &&
+                              msg.kind === 'file' &&
+                              msg.fileDataUrl?.startsWith('data:audio/') ? (
+                              <div className="space-y-1">
+                                <div className="flex items-center gap-2">
+                                  <audio src={msg.fileDataUrl} controls className="max-w-full h-9" />
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      triggerFileDownload(
+                                        msg.fileDataUrl!,
+                                        msg.fileName || 'audio.webm'
+                                      )
+                                    }
+                                    title="Download audio"
+                                    className="p-2 rounded-full bg-black/15 hover:bg-black/25 cursor-pointer shrink-0"
+                                  >
+                                    <Download className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                                <div className="text-[10px] opacity-75">
+                                  {msg.fileName || 'Voice Note'}
+                                </div>
+                              </div>
+                            ) : msg.kind === 'file' && msg.fileDataUrl ? (
+                              <a
+                                href={msg.fileDataUrl}
+                                download={msg.fileName || 'encrypted-file'}
+                                className={`flex items-center gap-2 py-0.5 underline font-medium ${
+                                  isMine ? 'text-emerald-100' : 'text-[#5B5CE6]'
+                                }`}
+                              >
+                                <Download className="w-4 h-4 shrink-0" />
+                                <span>{msg.fileName || 'Download attachment'}</span>
+                              </a>
+                            ) : envelope.body.startsWith('CW_RICH::') ? (
+                              (() => {
+                                try {
+                                  const rich = JSON.parse(envelope.body.slice(9));
+                                  if (rich.type === 'gif') {
+                                    return (
+                                      <img
+                                        src={rich.url}
+                                        alt={rich.title || 'GIF'}
+                                        className="max-h-56 rounded-xl object-cover"
+                                      />
+                                    );
+                                  }
+                                  if (rich.type === 'sticker') {
+                                    return (
+                                      <img
+                                        src={rich.dataUrl}
+                                        alt="Sticker"
+                                        className="w-32 h-32 object-contain"
+                                      />
+                                    );
+                                  }
+                                  if (rich.type === 'emote') {
+                                    return (
+                                      <div
+                                        className={`px-4 py-2.5 rounded-xl bg-gradient-to-r ${rich.bg} text-white font-extrabold text-sm flex items-center gap-2`}
+                                      >
+                                        <span className="text-2xl">{rich.emoji}</span>
+                                        <span>{rich.label}</span>
+                                      </div>
+                                    );
+                                  }
+                                  if (rich.type === 'poll') {
+                                    return (
+                                      <div className="space-y-2 min-w-[200px]">
+                                        <div className="font-bold text-sm">📊 {rich.question}</div>
+                                        <div className="space-y-1">
+                                          {(rich.options as string[]).map((opt, idx) => (
+                                            <button
+                                              key={idx}
+                                              type="button"
+                                              onClick={() =>
+                                                sendEncryptedContent(
+                                                  `Voted "${opt}" on poll: ${rich.question}`,
+                                                  'text'
+                                                )
+                                              }
+                                              className="w-full text-left px-3 py-1.5 rounded-lg bg-black/10 hover:bg-black/20 text-xs cursor-pointer transition"
+                                            >
+                                              - {opt}
+                                            </button>
+                                          ))}
+                                        </div>
+                                      </div>
+                                    );
+                                  }
+                                  if (rich.type === 'event') {
+                                    return (
+                                      <div className="space-y-1 min-w-[200px]">
+                                        <div className="font-bold text-sm">📅 {rich.title}</div>
+                                        {rich.date && (
+                                          <div className="text-xs opacity-85">
+                                            {new Date(rich.date).toLocaleString()}
+                                          </div>
+                                        )}
+                                        {rich.location && (
+                                          <div className="text-xs opacity-75">
+                                            📍 {rich.location}
+                                          </div>
+                                        )}
+                                      </div>
+                                    );
+                                  }
+                                  if (rich.type === 'contact') {
+                                    return (
+                                      <div className="space-y-1 min-w-[180px]">
+                                        <div className="text-[10px] uppercase tracking-wider opacity-70">
+                                          Shared Contact
+                                        </div>
+                                        <div className="font-bold text-sm">{rich.displayName}</div>
+                                        <div className="text-xs font-mono opacity-85">
+                                          @{rich.username}
+                                        </div>
+                                      </div>
+                                    );
+                                  }
+                                } catch {
+                                  // Fallback
+                                }
+                                return <p>{envelope.body}</p>;
+                              })()
+                            ) : (
+                              <p className="whitespace-pre-wrap break-words leading-relaxed">
+                                {envelope.body}
+                              </p>
+                            )}
+
+                            {tr && (
+                              <div
+                                className={`mt-2 pt-2 border-t text-xs space-y-1 ${
+                                  isMine
+                                    ? 'border-white/25'
+                                    : isDark
+                                    ? 'border-[#2E3838]'
+                                    : 'border-[#EAEAE4]'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-2 text-[10px] opacity-85">
+                                  <span className="flex items-center gap-1 font-semibold">
+                                    <Languages className="w-3 h-3" />
+                                    {tr.loading
+                                      ? `Translating to ${tr.targetLang}...`
+                                      : `${tr.detectedLang ? `${tr.detectedLang} → ` : ''}${tr.targetLang} • Private`}
+                                  </span>
+                                  {!tr.loading && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setTranslations((prev) => {
+                                          const next = { ...prev };
+                                          delete next[msg.packetId];
+                                          return next;
+                                        });
+                                      }}
+                                      className="hover:opacity-100 opacity-70 cursor-pointer"
+                                      title="Hide translation"
+                                    >
+                                      <X className="w-3 h-3" />
+                                    </button>
+                                  )}
+                                </div>
+                                {tr.loading ? (
+                                  <div className="flex items-center gap-1.5 opacity-80">
+                                    <Loader2 className="w-3 h-3 animate-spin" /> Translating...
+                                  </div>
+                                ) : (
+                                  <p className="whitespace-pre-wrap break-words leading-relaxed font-medium">
+                                    {tr.text}
+                                  </p>
+                                )}
+                              </div>
+                            )}
+
+                            <div className="flex items-center justify-end gap-1.5 mt-1 text-[10px] opacity-80 font-mono">
+                              {isPinned && <Pin className="w-2.5 h-2.5" />}
+                              {isStarred && <Star className="w-2.5 h-2.5 fill-current" />}
+                              <span>
+                                {new Date(msg.createdAt).toLocaleTimeString([], {
+                                  hour: '2-digit',
+                                  minute: '2-digit'
+                                })}
+                              </span>
+                              {isMine && (
+                                <CheckCheck
+                                  className={`w-3.5 h-3.5 ${
+                                    msg.isRead ? 'text-sky-300' : 'text-white/60'
+                                  }`}
+                                />
                               )}
                             </div>
-                          )}
-
-                          <div className="flex items-center justify-end gap-1.5 mt-1 text-[10px] opacity-70 font-mono">
-                            <span>
-                              {new Date(msg.createdAt).toLocaleTimeString([], {
-                                hour: '2-digit',
-                                minute: '2-digit'
-                              })}
-                            </span>
-                            {isMine && <CheckCheck className="w-3.5 h-3.5 text-emerald-100" />}
                           </div>
+
+                          {reactionEntries.length > 0 && (
+                            <div
+                              className={`flex flex-wrap gap-1 mt-1 ${
+                                isMine ? 'justify-end' : 'justify-start'
+                              }`}
+                            >
+                              {Array.from(
+                                reactionEntries.reduce((acc, [reactor, em]) => {
+                                  const list = acc.get(em) || [];
+                                  list.push(reactor);
+                                  acc.set(em, list);
+                                  return acc;
+                                }, new Map<string, string[]>())
+                              ).map(([em, reactors]) => (
+                                <button
+                                  key={em}
+                                  type="button"
+                                  onClick={() => sendReaction(msg.packetId, em)}
+                                  title={reactors.map((r) => `@${r}`).join(', ')}
+                                  className={`px-2 py-0.5 rounded-full border text-xs flex items-center gap-1 shadow-2xs cursor-pointer ${
+                                    reactors.includes(user.username)
+                                      ? 'bg-[#0B996E]/20 border-[#0B996E] text-[#0B996E] font-bold'
+                                      : `${cardSurface} ${textPrimary}`
+                                  }`}
+                                >
+                                  <span>{em}</span>
+                                  {reactors.length > 1 && (
+                                    <span className="text-[10px] font-mono">{reactors.length}</span>
+                                  )}
+                                </button>
+                              ))}
+                            </div>
+                          )}
                         </div>
 
                         {!selectionMode && !isMine && (
                           <button
                             type="button"
                             onClick={(e) => openMessageContextMenu(e, msg)}
-                            title="Message options (Translate / Select / Delete)"
+                            title="Message options"
                             className={`opacity-0 group-hover:opacity-100 focus:opacity-100 p-1.5 rounded-full transition cursor-pointer ${textMuted} hover:bg-black/5`}
                           >
                             <MoreVertical className="w-3.5 h-3.5" />
@@ -4204,7 +5159,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                         to: peerName,
                         isTyping: true
                       });
-                      // Auto-clear after 2 seconds of typing inactivity
                       typingIdleTimerRef.current = window.setTimeout(() => {
                         socketRef.current?.emit('typing', {
                           to: peerName,
@@ -4219,12 +5173,22 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                     }
                   }}
                   onSendText={(text) => sendEncryptedContent(text, 'text')}
-                  onSendFile={(file) => {
+                  onSendFile={(file, options?: EphemeralMediaOptions) => {
                     const reader = new FileReader();
                     reader.onload = () => {
+                      const mediaKind: 'image' | 'video' | 'audio' = file.type.startsWith('video/')
+                        ? 'video'
+                        : file.type.startsWith('audio/')
+                        ? 'audio'
+                        : 'image';
                       const envelope = JSON.stringify({
                         fileName: file.name,
-                        dataUrl: reader.result
+                        dataUrl: reader.result,
+                        caption: options?.caption,
+                        viewOnce: Boolean(options?.viewOnce),
+                        viewDurationSec: Number(options?.viewDurationSec) || 0,
+                        asDocument: Boolean(options?.asDocument),
+                        mediaKind
                       });
                       sendEncryptedContent(envelope, 'file', file.name);
                     };
@@ -4239,6 +5203,8 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                     }
                     setOutgoingP2P({ file, to: selectedContact.username });
                   }}
+                  replyTo={replyTo}
+                  onClearReply={() => setReplyTo(null)}
                   contacts={contacts}
                   sending={sending}
                   isDirectChat={Boolean(selectedContact)}
@@ -4251,7 +5217,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
               )}
             </div>
 
-            {/* RIGHT DRAWER 1: DIRECT PEER SECURITY INFO + LIVE BIO */}
             {showContactInfo && selectedContact && (
               <aside
                 className={`fixed inset-0 z-30 lg:static lg:w-72 border-l flex flex-col shrink-0 overflow-y-auto ${cardSurface}`}
@@ -4320,7 +5285,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                     {peerFingerprint || 'Verifying key...'}
                   </div>
 
-                  <div className={`pt-3 border-t ${borderClass}`}>
+                  <div className={`pt-3 border-t space-y-2 ${borderClass}`}>
                     {contacts.some((c) => c.username === selectedContact.username) ? (
                       <button
                         type="button"
@@ -4338,12 +5303,25 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                         Save to Contacts
                       </button>
                     )}
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openReportModal({
+                          targetType: 'user',
+                          targetId: selectedContact.username,
+                          targetLabel: `${selectedContact.displayName || selectedContact.username} (@${selectedContact.username})`
+                        })
+                      }
+                      className="w-full py-2.5 rounded-full border border-amber-500/30 bg-amber-500/10 hover:bg-amber-600 text-amber-600 hover:text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition"
+                    >
+                      <Flag className="w-3.5 h-3.5" /> Report @{selectedContact.username}
+                    </button>
                   </div>
                 </div>
               </aside>
             )}
 
-            {/* RIGHT DRAWER 2: GROUP INFO */}
             {showGroupInfo && selectedGroup && (
               <aside
                 className={`fixed inset-0 z-30 lg:static lg:w-84 border-l flex flex-col shrink-0 overflow-hidden ${cardSurface}`}
@@ -4594,12 +5572,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                                   </button>
                                 </div>
                               ))}
-                            </div>
-                          )}
-
-                          {addMemberQuery.trim().length >= 2 && addMemberResults.length === 0 && (
-                            <div className="text-[11px] text-amber-600 px-1">
-                              @{addMemberQuery.trim()} is unavailable or already in this group.
                             </div>
                           )}
 
@@ -4890,17 +5862,21 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                         </div>
                       )}
 
-                      <div className="p-4 space-y-1.5 text-xs">
-                        <div className="font-semibold text-[#0B996E] flex items-center gap-1.5">
-                          <Lock className="w-3.5 h-3.5" /> End-to-End Encryption
-                        </div>
-                        <p className={`text-[11px] leading-relaxed ${textMuted}`}>
-                          Group messages are encrypted with a shared AES-256-GCM key wrapped
-                          individually with each member&apos;s RSA-2048 public key.
-                        </p>
-                      </div>
-
                       <div className="p-4 space-y-2.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openReportModal({
+                              targetType: 'group',
+                              targetId: String(selectedGroup.id),
+                              targetLabel: `${selectedGroup.name} (Group #${selectedGroup.id})`
+                            })
+                          }
+                          className="w-full py-2 rounded-full border border-amber-500/30 bg-amber-500/10 hover:bg-amber-600 text-amber-600 hover:text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition"
+                        >
+                          <Flag className="w-3.5 h-3.5" /> Report Group
+                        </button>
+
                         {isSoleAdmin ? (
                           <div className="p-3 rounded-xl bg-[#FAF9F3] border border-[#E7DFC6] text-[11px] text-[#524B38] leading-relaxed">
                             You are the only admin. Promote another member to{' '}
@@ -4936,138 +5912,568 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
             )}
           </div>
         ) : (
-          /* WELCOME DASHBOARD WORKSPACE */
-          <div className="flex-1 overflow-y-auto p-6 sm:p-10" style={canvasStyle}>
-            <div className="max-w-3xl mx-auto space-y-6">
-              <div className="flex flex-wrap items-center justify-between gap-4">
-                <div>
-                  <h1 className={`text-2xl sm:text-3xl font-bold tracking-tight ${textPrimary}`}>
-                    Hello {profile.displayName}
+          <div
+            className="flex-1 flex flex-col items-center justify-between p-6 sm:p-10"
+            style={canvasStyle}
+          >
+            <div />
+
+            <div className="max-w-xl w-full text-center space-y-6">
+              <div className="space-y-2.5">
+                <div
+                  className={`w-14 h-14 mx-auto rounded-2xl border flex items-center justify-center shadow-2xs ${
+                    isDark ? 'bg-[#151A1A] border-[#252D2D]' : 'bg-white border-[#E7E7E1]'
+                  }`}
+                >
+                  <XongjogLogo size="md" />
+                </div>
+
+                <div className="space-y-1">
+                  <h1 className={`text-xl sm:text-2xl font-semibold tracking-tight ${textPrimary}`}>
+                    Xongjog • সংযোগ
                   </h1>
-                  <p className={`text-xs sm:text-sm mt-1 ${textMuted}`}>
-                    {profile.about || 'Your zero-knowledge Xongjog vault is unlocked and ready.'}
+                  <p className={`text-xs sm:text-sm ${textMuted}`}>
+                    Select a conversation on the left or open any of your 6 spaces below.
                   </p>
                 </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => startInstantConference('video')}
-                    className={`h-10 px-4 rounded-full border text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition ${iconBtn}`}
-                  >
-                    <Video className="w-4 h-4 text-[#0B996E]" /> New Meet (6)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowGroupModal(true)}
-                    className={`h-10 px-5 rounded-full text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition ${primaryPillBtn}`}
-                  >
-                    <Plus className="w-4 h-4" /> Create Group
-                  </button>
-                </div>
               </div>
 
-              <div
-                className={`rounded-3xl border p-6 sm:p-7 space-y-5 ${
-                  isDark
-                    ? 'bg-[#151A1A] border-[#252D2D]'
-                    : 'bg-[#FAF9F3] border-[#EAEAE0]'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-2.5">
-                    <XongjogLogo size="sm" />
-                    <span className={`font-bold text-sm ${textPrimary}`}>
-                      Get started with Xongjog
-                    </span>
-                  </div>
-                  <span
-                    className={`text-[11px] font-semibold px-2.5 py-1 rounded-full ${
-                      isDark ? 'bg-[#0B996E]/20 text-emerald-300' : 'bg-[#DCFCE7] text-[#065F46]'
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-left">
+                {(
+                  [
+                    {
+                      id: 'chats',
+                      label: 'Chats',
+                      meta: `${contacts.length} IDs`,
+                      icon: MessageSquare,
+                      accent: 'text-[#0B996E]'
+                    },
+                    {
+                      id: 'groups',
+                      label: 'Groups',
+                      meta: `${groups.length} active`,
+                      icon: Users,
+                      accent: 'text-[#0B996E]'
+                    },
+                    {
+                      id: 'rooms',
+                      label: 'Rooms',
+                      meta: `${liveRooms.length} live`,
+                      icon: Hash,
+                      accent: 'text-[#0B996E]'
+                    },
+                    {
+                      id: 'calls',
+                      label: 'Calls',
+                      meta: liveConferences.length > 0 ? `${liveConferences.length} live` : 'Up to 50',
+                      icon: PhoneCall,
+                      accent: 'text-[#0B996E]'
+                    },
+                    {
+                      id: 'statuses',
+                      label: 'Status',
+                      meta: unseenStatusCount > 0 ? 'New updates' : 'Up to date',
+                      icon: CircleDot,
+                      accent: 'text-[#0B996E]'
+                    },
+                    {
+                      id: 'ai',
+                      label: 'AI',
+                      meta: 'Assistant',
+                      icon: Sparkles,
+                      accent: 'text-[#5B5CE6]'
+                    }
+                  ] as const
+                ).map(({ id, label, meta, icon: Icon, accent }) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setTab(id)}
+                    className={`p-3.5 rounded-2xl border flex flex-col justify-between gap-2.5 transition cursor-pointer ${
+                      tab === id ? activeBoxOutline : softBoxOutline
                     }`}
                   >
-                    RSA-2048 • AES-256-GCM
-                  </span>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div
-                    className={`rounded-2xl border p-5 flex flex-col justify-between gap-4 ${cardSurface}`}
-                  >
-                    <div>
-                      <div className="text-3xl font-black text-[#0B996E] leading-none mb-3">1</div>
-                      <h3 className={`font-bold text-sm ${textPrimary}`}>
-                        1-on-1 Calls &amp; 6-Person Conferences
-                      </h3>
-                      <p className={`text-xs mt-1 leading-relaxed ${textMuted}`}>
-                        Open the Calls tab to call any contact directly or spin up an instant
-                        6-person voice/video conference with a shareable code.
-                      </p>
+                    <div className="flex items-center justify-between gap-2 w-full">
+                      <span
+                        className={`w-8 h-8 rounded-xl border flex items-center justify-center ${
+                          isDark
+                            ? 'bg-[#0E1111] border-[#262E2E]'
+                            : 'bg-white border-[#EAEAE4]'
+                        }`}
+                      >
+                        <Icon className={`w-4 h-4 ${accent}`} />
+                      </span>
+                      <span className={`text-[10px] font-mono ${textMuted}`}>{meta}</span>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => setTab('calls')}
-                      className="inline-flex items-center gap-1 text-xs font-semibold text-[#5B5CE6] hover:underline cursor-pointer w-fit"
-                    >
-                      Open Calls Hub <ArrowRight className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-
-                  <div
-                    className={`rounded-2xl border p-5 flex flex-col justify-between gap-4 ${cardSurface}`}
-                  >
-                    <div>
-                      <div className="text-3xl font-black text-[#0B996E] leading-none mb-3">2</div>
-                      <h3 className={`font-bold text-sm ${textPrimary}`}>
-                        Public &amp; Private Passkey Rooms
-                      </h3>
-                      <p className={`text-xs mt-1 leading-relaxed ${textMuted}`}>
-                        Join open public rooms directly or create passkey-protected private rooms
-                        with full Room Admin controls.
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setTab('rooms')}
-                      className={`h-9 px-4 rounded-full text-xs font-semibold w-fit cursor-pointer transition ${softAccentPill}`}
-                    >
-                      Explore Live Rooms
-                    </button>
-                  </div>
-                </div>
+                    <span className={`text-xs sm:text-sm font-semibold ${textPrimary}`}>
+                      {label}
+                    </span>
+                  </button>
+                ))}
               </div>
+            </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <div className={`rounded-2xl border p-5 ${cardSurface}`}>
-                  <div
-                    className={`text-[11px] font-semibold uppercase tracking-wider ${textMuted}`}
-                  >
-                    Saved Contacts
-                  </div>
-                  <div className={`text-2xl font-bold mt-1 ${textPrimary}`}>{contacts.length}</div>
-                </div>
-                <div className={`rounded-2xl border p-5 ${cardSurface}`}>
-                  <div
-                    className={`text-[11px] font-semibold uppercase tracking-wider ${textMuted}`}
-                  >
-                    Encrypted Groups
-                  </div>
-                  <div className={`text-2xl font-bold mt-1 ${textPrimary}`}>{groups.length}</div>
-                </div>
-                <div className={`rounded-2xl border p-5 ${cardSurface}`}>
-                  <div
-                    className={`text-[11px] font-semibold uppercase tracking-wider ${textMuted}`}
-                  >
-                    Live Rooms
-                  </div>
-                  <div className={`text-2xl font-bold mt-1 ${textPrimary}`}>{liveRooms.length}</div>
-                </div>
-              </div>
+            <div className={`text-[11px] flex items-center gap-1.5 ${textMuted}`}>
+              <Lock className="w-3 h-3 text-[#0B996E] shrink-0" />
+              <span>End-to-end encrypted • RSA-2048 &amp; AES-256-GCM</span>
             </div>
           </div>
         )}
       </main>
 
-      {/* PRIVATE ROOM PASSKEY UNLOCK MODAL */}
+      {/* PHOTO SOURCE PICKER */}
+      {showPhotoSourceModal && (
+        <div
+          onClick={() => {
+            setShowPhotoSourceModal(false);
+            setLiveWebcamOpen(false);
+          }}
+          className="fixed inset-0 z-50 bg-black/55 backdrop-blur-xs flex items-end sm:items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className={`w-full max-w-sm rounded-3xl border p-5 space-y-3 shadow-2xl ${cardSurface}`}
+          >
+            <div className="flex items-center justify-between">
+              <h3 className={`font-bold text-sm ${textPrimary}`}>Choose Photo Source</h3>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowPhotoSourceModal(false);
+                  setLiveWebcamOpen(false);
+                }}
+                className={`p-1.5 rounded-full cursor-pointer ${textMuted}`}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {liveWebcamOpen ? (
+              <div className="space-y-3">
+                {webcamError ? (
+                  <div className="space-y-2">
+                    <p className="text-xs text-red-500">{webcamError}</p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLiveWebcamOpen(false);
+                        cameraAvatarInputRef.current?.click();
+                      }}
+                      className={`w-full h-10 rounded-full text-xs font-semibold cursor-pointer ${primaryPillBtn}`}
+                    >
+                      Open Device Camera Picker
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <video
+                      ref={cropVideoRef}
+                      autoPlay
+                      playsInline
+                      muted
+                      className="w-full h-56 rounded-2xl object-cover bg-black -scale-x-100"
+                    />
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setLiveWebcamOpen(false)}
+                        className={`flex-1 h-10 rounded-full border text-xs font-semibold cursor-pointer ${iconBtn}`}
+                      >
+                        Back
+                      </button>
+                      <button
+                        type="button"
+                        onClick={snapWebcamForCrop}
+                        className={`flex-1 h-10 rounded-full text-xs font-semibold cursor-pointer ${primaryPillBtn}`}
+                      >
+                        Capture &amp; Crop
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (typeof navigator !== 'undefined' && navigator.mediaDevices) {
+                      setLiveWebcamOpen(true);
+                    } else {
+                      cameraAvatarInputRef.current?.click();
+                    }
+                  }}
+                  className={`w-full p-3 rounded-2xl border flex items-center gap-3 text-left text-xs font-semibold cursor-pointer transition ${subSurface} hover:border-[#0B996E] ${textPrimary}`}
+                >
+                  <Camera className="w-4 h-4 text-[#0B996E] shrink-0" />
+                  <span>Camera</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => avatarInputRef.current?.click()}
+                  className={`w-full p-3 rounded-2xl border flex items-center gap-3 text-left text-xs font-semibold cursor-pointer transition ${subSurface} hover:border-[#0B996E] ${textPrimary}`}
+                >
+                  <ImageIcon className="w-4 h-4 text-[#0B996E] shrink-0" />
+                  <span>Gallery / Device</span>
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* CROP & ROTATE PROFILE PHOTO MODAL */}
+      {cropSourceUrl && (
+        <div
+          onClick={() => setCropSourceUrl(null)}
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className={`w-full max-w-sm rounded-3xl border p-5 space-y-4 shadow-2xl ${cardSurface}`}
+          >
+            <div className="flex items-center justify-between">
+              <h3 className={`font-bold text-sm ${textPrimary}`}>Select Photo Area</h3>
+              <button
+                type="button"
+                onClick={() => setCropSourceUrl(null)}
+                className={`p-1.5 rounded-full cursor-pointer ${textMuted}`}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div
+              onPointerDown={(e) => {
+                cropDraggingRef.current = {
+                  startX: e.clientX,
+                  startY: e.clientY,
+                  origX: cropOffset.x,
+                  origY: cropOffset.y
+                };
+              }}
+              onPointerMove={(e) => {
+                if (!cropDraggingRef.current) return;
+                const dx = e.clientX - cropDraggingRef.current.startX;
+                const dy = e.clientY - cropDraggingRef.current.startY;
+                setCropOffset({
+                  x: Math.max(-110, Math.min(110, cropDraggingRef.current.origX + dx)),
+                  y: Math.max(-110, Math.min(110, cropDraggingRef.current.origY + dy))
+                });
+              }}
+              onPointerUp={() => {
+                cropDraggingRef.current = null;
+              }}
+              onPointerCancel={() => {
+                cropDraggingRef.current = null;
+              }}
+              className="relative w-[260px] h-[260px] mx-auto rounded-2xl overflow-hidden bg-black border-2 border-[#0B996E] touch-none cursor-grab active:cursor-grabbing flex items-center justify-center"
+            >
+              <img
+                src={cropSourceUrl}
+                alt="Crop preview"
+                draggable={false}
+                style={{
+                  transform: `translate(${cropOffset.x}px, ${cropOffset.y}px) rotate(${cropRotation}deg) scale(${cropZoom})`,
+                  maxWidth: cropNaturalSize.w >= cropNaturalSize.h ? 'none' : '100%',
+                  maxHeight: cropNaturalSize.h > cropNaturalSize.w ? 'none' : '100%'
+                }}
+                className="select-none pointer-events-none transition-transform duration-75"
+              />
+              <div className="pointer-events-none absolute inset-0 grid grid-cols-3 grid-rows-3">
+                {Array.from({ length: 9 }).map((_, idx) => (
+                  <div key={idx} className="border border-white/20" />
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className={textMuted}>Zoom</span>
+                <span className="font-mono">{cropZoom.toFixed(1)}×</span>
+              </div>
+              <input
+                type="range"
+                min={1}
+                max={3}
+                step={0.1}
+                value={cropZoom}
+                onChange={(e) => setCropZoom(Number(e.target.value))}
+                className="w-full accent-[#0B996E] cursor-pointer"
+              />
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  setCropRotation((r) => (((r + 90) % 360) as 0 | 90 | 180 | 270))
+                }
+                className={`h-10 px-3.5 rounded-full border text-xs font-semibold cursor-pointer ${iconBtn}`}
+              >
+                Rotate 90°
+              </button>
+              <button
+                type="button"
+                onClick={() => setCropSourceUrl(null)}
+                className={`flex-1 h-10 rounded-full border text-xs font-semibold cursor-pointer ${iconBtn}`}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmCroppedAvatar}
+                className={`flex-1 h-10 rounded-full text-xs font-semibold cursor-pointer ${primaryPillBtn}`}
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {viewOnceSession && (
+        <div
+          onClick={() => destroyViewOnceMessage(viewOnceSession.msg)}
+          onContextMenu={(e) => e.preventDefault()}
+          className="fixed inset-0 z-50 bg-black/95 text-white flex flex-col select-none"
+        >
+          <div className="p-4 flex items-center justify-between bg-black/60 border-b border-white/10">
+            <div className="flex items-center gap-2.5">
+              <span className="w-7 h-7 rounded-full border-2 border-dashed border-[#0B996E] text-[#0B996E] flex items-center justify-center text-xs font-black">
+                1×
+              </span>
+              <div>
+                <div className="text-sm font-bold flex items-center gap-1.5">
+                  <span>@{viewOnceSession.msg.sender}</span>
+                  {viewOnceSession.meta.viewDurationSec > 0 && (
+                    <span className="px-2 py-0.5 rounded-full bg-red-600 text-[11px] font-mono inline-flex items-center gap-1">
+                      <Clock className="w-3 h-3" /> {viewOnceSession.remainingSec}s
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] opacity-75">
+                  View-Once Protected • Auto-deletes when closed
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => destroyViewOnceMessage(viewOnceSession.msg)}
+              className="p-2 rounded-full bg-white/15 hover:bg-white/25 cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="relative flex-1 flex items-center justify-center p-4 overflow-hidden"
+          >
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center opacity-15 rotate-[-24deg] text-2xl font-mono font-bold tracking-widest">
+              @{user.username} • XONGJOG 1× PROTECTED
+            </div>
+
+            {viewOnceSession.blurred ? (
+              <div className="text-center space-y-2 p-6">
+                <ShieldAlert className="w-12 h-12 text-amber-400 mx-auto" />
+                <div className="font-bold text-base">Protected Content Hidden</div>
+                <div className="text-xs opacity-75">
+                  Focus lost or screenshot shortcut blocked.
+                </div>
+              </div>
+            ) : viewOnceSession.meta.mediaKind === 'video' ? (
+              <video
+                src={viewOnceSession.meta.dataUrl}
+                controls
+                controlsList="nodownload"
+                disablePictureInPicture
+                autoPlay
+                playsInline
+                onEnded={() => destroyViewOnceMessage(viewOnceSession.msg)}
+                className="max-h-[80dvh] max-w-full rounded-2xl shadow-2xl"
+              />
+            ) : viewOnceSession.meta.mediaKind === 'audio' ? (
+              <div className="w-full max-w-sm p-8 rounded-3xl bg-white/10 border border-white/15 text-center space-y-4">
+                <AudioLines className="w-14 h-14 text-[#0B996E] mx-auto animate-pulse" />
+                <div className="text-sm font-bold">1× Ephemeral Voice Note</div>
+                <audio
+                  src={viewOnceSession.meta.dataUrl}
+                  controls
+                  controlsList="nodownload"
+                  autoPlay
+                  onEnded={() => destroyViewOnceMessage(viewOnceSession.msg)}
+                  className="w-full"
+                />
+              </div>
+            ) : (
+              <img
+                src={viewOnceSession.meta.dataUrl}
+                alt="1x View Once"
+                draggable={false}
+                className="max-h-[80dvh] max-w-full rounded-2xl object-contain shadow-2xl pointer-events-none"
+              />
+            )}
+          </div>
+        </div>
+      )}
+
+      {forwardMsg && (
+        <div
+          onClick={() => setForwardMsg(null)}
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className={`w-full max-w-sm rounded-3xl border p-5 space-y-4 shadow-2xl ${cardSurface}`}
+          >
+            <div className="flex items-center justify-between">
+              <h3 className={`font-bold text-base flex items-center gap-2 ${textPrimary}`}>
+                <Forward className="w-4 h-4 text-[#0B996E]" /> Forward Encrypted Message
+              </h3>
+              <button
+                type="button"
+                onClick={() => setForwardMsg(null)}
+                className={`p-1.5 rounded-full cursor-pointer ${textMuted}`}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="max-h-72 overflow-y-auto space-y-2">
+              {contacts.map((c) => (
+                <button
+                  key={c.username}
+                  type="button"
+                  onClick={() => handleForwardToTarget({ contact: c })}
+                  className={`w-full p-2.5 rounded-xl border flex items-center justify-between text-xs cursor-pointer transition ${subSurface} hover:border-[#0B996E]`}
+                >
+                  <span className="font-semibold">{c.displayName || c.username}</span>
+                  <span className="text-[#0B996E] font-bold">Send →</span>
+                </button>
+              ))}
+              {groups.map((g) => (
+                <button
+                  key={g.id}
+                  type="button"
+                  onClick={() => handleForwardToTarget({ group: g })}
+                  className={`w-full p-2.5 rounded-xl border flex items-center justify-between text-xs cursor-pointer transition ${subSurface} hover:border-[#0B996E]`}
+                >
+                  <span className="font-semibold">Group: {g.name}</span>
+                  <span className="text-[#5B5CE6] font-bold">Send →</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {reportModal && (
+        <div
+          onClick={() => setReportModal(null)}
+          className="fixed inset-0 z-50 bg-black/55 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <form
+            onSubmit={handleSubmitReport}
+            onClick={(e) => e.stopPropagation()}
+            className={`w-full max-w-md rounded-3xl border p-6 space-y-4 shadow-2xl ${cardSurface}`}
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Flag className="w-5 h-5 text-amber-500" />
+                <div>
+                  <h3 className={`font-bold text-base ${textPrimary}`}>
+                    Report {reportModal.targetLabel}
+                  </h3>
+                  <p className={`text-[11px] ${textMuted}`}>
+                    Automated Tiered Moderation • False critical reports result in account suspension
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReportModal(null)}
+                className={`p-1.5 rounded-full cursor-pointer ${textMuted}`}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className={`block text-xs font-semibold ${textMuted}`}>
+                Select Violation Category
+              </label>
+              <div className="space-y-1.5 max-h-52 overflow-y-auto">
+                {REPORT_CATEGORIES.map((cat) => (
+                  <label
+                    key={cat.id}
+                    className={`p-2.5 rounded-xl border flex items-center justify-between gap-2 text-xs cursor-pointer transition ${
+                      reportCategory === cat.id
+                        ? cat.critical
+                          ? 'border-red-500 bg-red-500/10 text-red-500 font-semibold'
+                          : 'border-[#0B996E] bg-[#0B996E]/10 text-[#0B996E] font-semibold'
+                        : `${subSurface} ${textPrimary}`
+                    }`}
+                  >
+                    <span>{cat.label}</span>
+                    <input
+                      type="radio"
+                      name="reportCategory"
+                      checked={reportCategory === cat.id}
+                      onChange={() => setReportCategory(cat.id)}
+                      className="accent-[#0B996E]"
+                    />
+                  </label>
+                ))}
+              </div>
+            </div>
+
+            {reportModal.packetId && (
+              <div
+                className={`p-2.5 rounded-xl border text-[11px] font-mono flex items-center gap-2 ${subSurface} text-[#0B996E]`}
+              >
+                <ShieldCheck className="w-4 h-4 shrink-0" />
+                <span className="truncate">
+                  Cryptographic Packet Proof Attached: {reportModal.packetId.slice(0, 18)}...
+                </span>
+              </div>
+            )}
+
+            <div>
+              <label className={`block text-xs font-semibold mb-1 ${textMuted}`}>
+                Additional Details (Optional)
+              </label>
+              <textarea
+                rows={2}
+                maxLength={300}
+                value={reportDetails}
+                onChange={(e) => setReportDetails(e.target.value)}
+                placeholder="Briefly describe the issue..."
+                className={`w-full p-3 rounded-xl border text-xs focus:outline-none focus:border-[#0B996E] resize-none ${subSurface} ${textPrimary}`}
+              />
+            </div>
+
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setReportModal(null)}
+                className={`flex-1 h-10 rounded-full border text-xs font-semibold cursor-pointer ${subSurface} ${textMuted}`}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={reportBusy}
+                className="flex-1 h-10 rounded-full bg-red-600 hover:bg-red-700 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+              >
+                {reportBusy ? 'Submitting...' : 'Submit Report'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {roomPasskeyPrompt && (
         <div
           onClick={() => setRoomPasskeyPrompt(null)}
@@ -5101,15 +6507,25 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                 {roomPasskeyError}
               </div>
             )}
-            <input
-              type="password"
-              required
-              value={roomPasskeyInput}
-              onChange={(e) => setRoomPasskeyInput(e.target.value)}
-              placeholder="Enter room passkey..."
-              autoFocus
-              className={`w-full h-10 px-3.5 rounded-xl border text-sm focus:outline-none focus:border-[#5B5CE6] ${subSurface} ${textPrimary}`}
-            />
+            <div className="relative">
+              <input
+                type={showUnlockPasskey ? 'text' : 'password'}
+                required
+                value={roomPasskeyInput}
+                onChange={(e) => setRoomPasskeyInput(e.target.value)}
+                placeholder="Enter room passkey..."
+                autoFocus
+                className={`w-full h-10 pl-3.5 pr-10 rounded-xl border text-sm focus:outline-none focus:border-[#5B5CE6] ${subSurface} ${textPrimary}`}
+              />
+              <button
+                type="button"
+                onClick={() => setShowUnlockPasskey((v) => !v)}
+                title={showUnlockPasskey ? 'Hide passkey' : 'Show passkey'}
+                className={`absolute right-3 top-1/2 -translate-y-1/2 cursor-pointer ${textMuted} hover:text-[#5B5CE6]`}
+              >
+                {showUnlockPasskey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
             <button
               type="submit"
               className={`w-full h-10 rounded-full text-sm font-semibold cursor-pointer ${primaryPillBtn}`}
@@ -5120,19 +6536,150 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
         </div>
       )}
 
-      {/* RIGHT-CLICK MESSAGE CONTEXT MENU */}
       {contextMenu && (
         <div
           style={{ left: contextMenu.x, top: contextMenu.y }}
           onClick={(e) => e.stopPropagation()}
-          className={`fixed z-50 w-60 rounded-2xl border p-2 shadow-2xl ${cardSurface}`}
+          className={`fixed z-50 w-64 rounded-2xl border p-2 shadow-2xl space-y-1 ${cardSurface}`}
         >
-          {contextMenu.msg.kind === 'text' && !contextMenu.msg.text.startsWith('CW_RICH::') && (
-            <div className={`px-1.5 py-1.5 border-b mb-1.5 ${borderClass}`}>
-              <div
-                className={`text-[10px] uppercase tracking-wider font-semibold flex items-center gap-1.5 mb-1.5 ${textMuted}`}
+          <div className={`flex items-center justify-between px-1.5 py-1.5 border-b ${borderClass}`}>
+            {REACTION_EMOJIS.map((em) => {
+              const active = reactionsByPacket[contextMenu.msg.packetId]?.[user.username] === em;
+              return (
+                <button
+                  key={em}
+                  type="button"
+                  onClick={() => sendReaction(contextMenu.msg.packetId, em)}
+                  className={`w-8 h-8 rounded-full flex items-center justify-center text-lg hover:scale-125 transition cursor-pointer ${
+                    active ? 'bg-[#0B996E]/20 ring-1 ring-[#0B996E]' : ''
+                  }`}
+                >
+                  {em}
+                </button>
+              );
+            })}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              const parsed = parseQuotedEnvelope(contextMenu.msg.text);
+              setReplyTo({
+                packetId: contextMenu.msg.packetId,
+                sender: contextMenu.msg.sender,
+                preview:
+                  contextMenu.msg.kind === 'file'
+                    ? contextMenu.msg.fileName || 'Encrypted attachment'
+                    : parsed.body.slice(0, 80)
+              });
+              setContextMenu(null);
+            }}
+            className={`w-full px-3 py-2 rounded-xl flex items-center gap-2.5 text-xs font-medium cursor-pointer text-left ${
+              isDark ? 'hover:bg-white/5' : 'hover:bg-[#F5F5F0]'
+            }`}
+          >
+            <Reply className="w-3.5 h-3.5 text-[#0B996E]" />
+            <span>Reply</span>
+          </button>
+
+          {contextMenu.msg.kind === 'text' && (
+            <button
+              type="button"
+              onClick={() => {
+                const parsed = parseQuotedEnvelope(contextMenu.msg.text);
+                navigator.clipboard?.writeText(parsed.body).catch(() => {});
+                setInfoToast('Message copied to clipboard.');
+                setContextMenu(null);
+              }}
+              className={`w-full px-3 py-2 rounded-xl flex items-center gap-2.5 text-xs font-medium cursor-pointer text-left ${
+                isDark ? 'hover:bg-white/5' : 'hover:bg-[#F5F5F0]'
+              }`}
+            >
+              <Copy className={`w-3.5 h-3.5 ${textMuted}`} />
+              <span>Copy</span>
+            </button>
+          )}
+
+          {contextMenu.msg.kind === 'file' &&
+            contextMenu.msg.fileDataUrl &&
+            !parseViewOnceMetadata(contextMenu.msg) && (
+              <button
+                type="button"
+                onClick={() => {
+                  triggerFileDownload(contextMenu.msg.fileDataUrl!, contextMenu.msg.fileName);
+                  setInfoToast(`Downloading ${contextMenu.msg.fileName || 'file'}...`);
+                  setContextMenu(null);
+                }}
+                className={`w-full px-3 py-2 rounded-xl flex items-center gap-2.5 text-xs font-medium cursor-pointer text-left ${
+                  isDark ? 'hover:bg-white/5' : 'hover:bg-[#F5F5F0]'
+                }`}
               >
-                <Languages className="w-3 h-3 text-[#0B996E]" /> Translate Privately
+                <Download className="w-3.5 h-3.5 text-[#0B996E]" />
+                <span>Download</span>
+              </button>
+            )}
+
+          {!parseViewOnceMetadata(contextMenu.msg) && (
+            <button
+              type="button"
+              onClick={() => {
+                setForwardMsg(contextMenu.msg);
+                setContextMenu(null);
+              }}
+              className={`w-full px-3 py-2 rounded-xl flex items-center gap-2.5 text-xs font-medium cursor-pointer text-left ${
+                isDark ? 'hover:bg-white/5' : 'hover:bg-[#F5F5F0]'
+              }`}
+            >
+              <Forward className={`w-3.5 h-3.5 ${textMuted}`} />
+              <span>Forward</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => togglePinMessage(contextMenu.msg.packetId)}
+            className={`w-full px-3 py-2 rounded-xl flex items-center gap-2.5 text-xs font-medium cursor-pointer text-left ${
+              isDark ? 'hover:bg-white/5' : 'hover:bg-[#F5F5F0]'
+            }`}
+          >
+            <Pin className={`w-3.5 h-3.5 ${textMuted}`} />
+            <span>
+              {pinnedPacketIds.includes(contextMenu.msg.packetId) ? 'Unpin' : 'Pin'}
+            </span>
+          </button>
+
+          {contextMenu.msg.kind === 'text' && (
+            <button
+              type="button"
+              onClick={() => askAiAboutMessage(contextMenu.msg)}
+              className={`w-full px-3 py-2 rounded-xl flex items-center gap-2.5 text-xs font-medium cursor-pointer text-left ${
+                isDark ? 'hover:bg-white/5' : 'hover:bg-[#F5F5F0]'
+              }`}
+            >
+              <Sparkles className="w-3.5 h-3.5 text-[#5B5CE6]" />
+              <span>Ask XongjogAI</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => toggleStarMessage(contextMenu.msg.packetId)}
+            className={`w-full px-3 py-2 rounded-xl flex items-center gap-2.5 text-xs font-medium cursor-pointer text-left ${
+              isDark ? 'hover:bg-white/5' : 'hover:bg-[#F5F5F0]'
+            }`}
+          >
+            <Star className={`w-3.5 h-3.5 ${textMuted}`} />
+            <span>
+              {starredPacketIds.includes(contextMenu.msg.packetId) ? 'Unstar' : 'Star'}
+            </span>
+          </button>
+
+          {contextMenu.msg.kind === 'text' && (
+            <div className={`px-2 py-1.5 border-t border-b ${borderClass}`}>
+              <div
+                className={`text-[10px] uppercase tracking-wider font-semibold flex items-center gap-1 mb-1 ${textMuted}`}
+              >
+                <Languages className="w-3 h-3 text-[#0B996E]" /> Translate
               </div>
               <form
                 onSubmit={(e) => {
@@ -5142,19 +6689,18 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                   handleTranslateMessage(contextMenu.msg, lang);
                   setCustomTranslateLang('');
                 }}
-                className="flex gap-1 mb-1.5"
+                className="flex gap-1 mb-1"
               >
                 <input
                   type="text"
                   value={customTranslateLang}
                   onChange={(e) => setCustomTranslateLang(e.target.value)}
-                  placeholder="Type any language..."
-                  className={`flex-1 min-w-0 px-2.5 py-1 rounded-lg border text-[11px] focus:outline-none focus:border-[#0B996E] ${subSurface} ${textPrimary}`}
-                  autoFocus
+                  placeholder="Any language..."
+                  className={`flex-1 min-w-0 px-2 py-1 rounded-lg border text-[11px] focus:outline-none ${subSurface} ${textPrimary}`}
                 />
                 <button
                   type="submit"
-                  className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer shrink-0 ${primaryPillBtn}`}
+                  className={`px-2 py-1 rounded-lg text-[11px] font-semibold cursor-pointer ${primaryPillBtn}`}
                 >
                   Go
                 </button>
@@ -5165,10 +6711,8 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                     key={lang}
                     type="button"
                     onClick={() => handleTranslateMessage(contextMenu.msg, lang)}
-                    className={`px-2 py-1 rounded-lg text-[11px] font-semibold text-left transition cursor-pointer ${
-                      isDark
-                        ? 'bg-[#1D2424] hover:bg-[#0B996E] text-zinc-200 hover:text-white'
-                        : 'bg-[#F5F5F0] hover:bg-[#DCFCE7] text-[#1B1B1B] hover:text-[#065F46]'
+                    className={`px-2 py-0.5 rounded-md text-[10px] font-semibold text-left cursor-pointer ${
+                      isDark ? 'bg-[#1D2424] hover:bg-[#0B996E]' : 'bg-[#F5F5F0] hover:bg-[#DCFCE7]'
                     }`}
                   >
                     {lang}
@@ -5178,23 +6722,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
             </div>
           )}
 
-          {contextMenu.msg.kind === 'text' && !contextMenu.msg.text.startsWith('CW_RICH::') && (
-            <button
-              type="button"
-              onClick={() => {
-                navigator.clipboard?.writeText(contextMenu.msg.text).catch(() => {});
-                setInfoToast('Message copied to clipboard.');
-                setContextMenu(null);
-              }}
-              className={`w-full px-3 py-2 rounded-xl flex items-center gap-2.5 text-xs font-medium cursor-pointer text-left ${
-                isDark ? 'hover:bg-white/5' : 'hover:bg-[#F5F5F0]'
-              }`}
-            >
-              <Copy className={`w-3.5 h-3.5 ${textMuted}`} />
-              <span>Copy text</span>
-            </button>
-          )}
-
           <button
             type="button"
             onClick={() => {
@@ -5202,13 +6729,33 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
               setSelectedPacketIds([contextMenu.msg.packetId]);
               setContextMenu(null);
             }}
-            className={`w-full px-3 py-2 rounded-xl flex items-center gap-2.5 text-xs font-medium cursor-pointer text-left ${
+            className={`w-full px-3 py-1.5 rounded-xl flex items-center gap-2.5 text-xs font-medium cursor-pointer text-left ${
               isDark ? 'hover:bg-white/5' : 'hover:bg-[#F5F5F0]'
             }`}
           >
             <CheckSquare className="w-3.5 h-3.5 text-[#0B996E]" />
-            <span>Select messages</span>
+            <span>Select</span>
           </button>
+
+          {contextMenu.msg.sender !== user.username && (
+            <button
+              type="button"
+              onClick={() => {
+                const targetMsg = contextMenu.msg;
+                setContextMenu(null);
+                openReportModal({
+                  targetType: 'user',
+                  targetId: targetMsg.sender,
+                  targetLabel: `@${targetMsg.sender} (Message)`,
+                  packetId: targetMsg.packetId
+                });
+              }}
+              className="w-full px-3 py-1.5 rounded-xl hover:bg-amber-500/10 text-amber-600 flex items-center gap-2.5 text-xs font-semibold cursor-pointer text-left"
+            >
+              <Flag className="w-3.5 h-3.5" />
+              <span>Report</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -5216,7 +6763,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
               setDeleteModalPackets([contextMenu.msg.packetId]);
               setContextMenu(null);
             }}
-            className="w-full px-3 py-2 rounded-xl hover:bg-red-500/10 text-red-500 flex items-center gap-2.5 text-xs font-semibold cursor-pointer text-left"
+            className="w-full px-3 py-1.5 rounded-xl hover:bg-red-500/10 text-red-500 flex items-center gap-2.5 text-xs font-semibold cursor-pointer text-left"
           >
             <Trash2 className="w-3.5 h-3.5" />
             <span>Delete</span>
@@ -5224,7 +6771,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
         </div>
       )}
 
-      {/* DELETE MESSAGE MODAL */}
       {deleteModalPackets && deleteModalPackets.length > 0 && (
         <div
           onClick={() => setDeleteModalPackets(null)}
@@ -5271,7 +6817,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
         </div>
       )}
 
-      {/* CREATE ENCRYPTED GROUP MODAL */}
       {showGroupModal && (
         <div className="fixed inset-0 z-40 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4">
           <form
@@ -5359,37 +6904,24 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
 
             <div className="space-y-2">
               <div className={`text-xs font-semibold ${textPrimary}`}>
-                Add Initial Members (Optional)
+                Add Members Now (Optional)
               </div>
-              <div className="relative">
-                <Search
-                  className={`w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 ${textMuted}`}
-                />
-                <input
-                  type="search"
-                  value={createMemberQuery}
-                  onChange={(e) => setCreateMemberQuery(e.target.value)}
-                  placeholder="Search any Xongjog ID..."
-                  className={`w-full pl-9 pr-3 py-2 rounded-xl border text-xs focus:outline-none focus:border-[#0B996E] ${subSurface} ${textPrimary}`}
-                />
-              </div>
-
               {pickedMembers.length > 0 && (
                 <div className="flex flex-wrap gap-1.5">
-                  {pickedMembers.map((m) => (
+                  {pickedMembers.map((pm) => (
                     <span
-                      key={m.username}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#DCFCE7] text-[#065F46] text-[11px] font-semibold"
+                      key={pm.username}
+                      className="px-2.5 py-1 rounded-full bg-[#DCFCE7] border border-[#B9F2CC] text-[#065F46] text-[11px] font-semibold flex items-center gap-1.5"
                     >
-                      @{m.username}
+                      @{pm.username}
                       <button
                         type="button"
                         onClick={() =>
                           setPickedMembers((prev) =>
-                            prev.filter((p) => p.username !== m.username)
+                            prev.filter((p) => p.username !== pm.username)
                           )
                         }
-                        className="cursor-pointer"
+                        className="hover:opacity-75 cursor-pointer"
                       >
                         <X className="w-3 h-3" />
                       </button>
@@ -5398,28 +6930,51 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                 </div>
               )}
 
+              <div className="relative">
+                <Search
+                  className={`w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 ${textMuted}`}
+                />
+                <input
+                  type="search"
+                  value={createMemberQuery}
+                  onChange={(e) => setCreateMemberQuery(e.target.value)}
+                  placeholder="Search any Xongjog user by username or name..."
+                  className={`w-full pl-9 pr-3 py-2 rounded-xl border text-xs focus:outline-none focus:border-[#0B996E] ${subSurface} ${textPrimary}`}
+                />
+              </div>
+
               <div
-                className={`max-h-36 overflow-y-auto rounded-xl border divide-y ${subSurface} ${borderClass}`}
+                className={`max-h-40 overflow-y-auto rounded-xl border divide-y ${subSurface} ${borderClass}`}
               >
-                {createMemberResults.length === 0 ? (
-                  <div className={`p-3 text-[11px] text-center ${textMuted}`}>
-                    {createMemberQuery
+                {(createMemberQuery.trim()
+                  ? createMemberResults
+                  : contacts.filter((c) => !pickedMembers.some((p) => p.username === c.username))
+                ).length === 0 ? (
+                  <div className={`p-3 text-center text-xs ${textMuted}`}>
+                    {createMemberQuery.trim()
                       ? 'No matching users found.'
-                      : 'Type a Xongjog ID to search anyone on Xongjog.'}
+                      : 'Search any Xongjog ID above to add members.'}
                   </div>
                 ) : (
-                  createMemberResults.map((u) => (
+                  (createMemberQuery.trim()
+                    ? createMemberResults
+                    : contacts.filter(
+                        (c) => !pickedMembers.some((p) => p.username === c.username)
+                      )
+                  ).map((u) => (
                     <button
                       key={u.username}
                       type="button"
                       onClick={() => setPickedMembers((prev) => [...prev, u])}
-                      className="w-full px-3 py-2 flex items-center justify-between text-left hover:bg-[#DCFCE7]/50 text-xs cursor-pointer"
+                      className={`w-full px-3 py-2 text-left flex items-center justify-between text-xs cursor-pointer transition ${
+                        isDark ? 'hover:bg-white/5' : 'hover:bg-[#EAEAE4]/60'
+                      }`}
                     >
                       <div>
                         <span className={`font-semibold ${textPrimary}`}>{u.displayName}</span>{' '}
                         <span className={`font-mono ${textMuted}`}>@{u.username}</span>
                       </div>
-                      <span className="text-[11px] text-[#0B996E] font-semibold">+ Add</span>
+                      <span className="text-[#0B996E] font-bold">+ Add</span>
                     </button>
                   ))
                 )}
@@ -5429,15 +6984,17 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
             <button
               type="submit"
               disabled={groupActionBusy}
-              className={`w-full h-11 rounded-full font-semibold text-sm cursor-pointer transition disabled:opacity-50 ${primaryPillBtn}`}
+              className={`w-full h-11 rounded-full text-sm font-semibold cursor-pointer disabled:opacity-50 transition ${primaryPillBtn}`}
             >
-              {groupActionBusy ? 'Generating AES-256 Key...' : 'Create Encrypted Group'}
+              {groupActionBusy
+                ? 'Generating Group Keys...'
+                : `Create Group${pickedMembers.length > 0 ? ` (${pickedMembers.length + 1} members)` : ''}`}
             </button>
           </form>
         </div>
       )}
 
-      {/* 1-ON-1 VOICE & VIDEO CALL MODAL (Supports Floating PiP Popup) */}
+      {/* 1-ON-1 WEBRTC VOICE & VIDEO CALL MODAL */}
       {activeCall && socketRef.current && (
         <CallModal
           socket={socketRef.current}
@@ -5451,7 +7008,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
           direction={activeCall.direction}
           incomingOffer={activeCall.incomingOffer}
           minimized={callMinimized}
-          onToggleMinimize={() => setCallMinimized((prev) => !prev)}
+          onToggleMinimize={() => setCallMinimized((v) => !v)}
           onClose={() => {
             setCallMinimized(false);
             setActiveCall(null);
@@ -5459,19 +7016,103 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
         />
       )}
 
-      {/* 6-PERSON AUDIO & VIDEO CONFERENCE MODAL */}
+      {/* FLOATING 1-ON-1 CALL POP-UP (WHEN MINIMIZED) */}
+      {activeCall && callMinimized && (
+        <div
+          className={`fixed bottom-4 right-4 z-50 w-76 rounded-2xl border p-3.5 shadow-2xl flex items-center justify-between gap-3 ${cardSurface}`}
+        >
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5">
+              <span className="w-2 h-2 rounded-full bg-[#0B996E] animate-pulse shrink-0" />
+              <span className={`text-xs font-bold truncate ${textPrimary}`}>
+                {activeCall.peer.displayName || activeCall.peer.username}
+              </span>
+            </div>
+            <div className={`text-[11px] truncate mt-0.5 ${textMuted}`}>
+              1-on-1 {activeCall.callType === 'video' ? 'Video' : 'Voice'} Call • Minimized
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setCallMinimized(false)}
+              className={`px-3 py-1.5 rounded-full text-[11px] font-semibold cursor-pointer ${primaryPillBtn}`}
+            >
+              Expand
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setCallMinimized(false);
+                setActiveCall(null);
+              }}
+              className="px-2.5 py-1.5 rounded-full bg-red-600 hover:bg-red-700 text-white text-[11px] font-semibold cursor-pointer"
+            >
+              End
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* MULTI-PERSON VOICE & VIDEO CONFERENCE MODAL (UP TO 50) */}
       {activeConference && socketRef.current && (
         <ConferenceModal
           socket={socketRef.current}
           confId={activeConference.confId}
           title={activeConference.title}
           callType={activeConference.callType}
+          unlimited={activeConference.unlimited}
+          minimized={confMinimized}
+          onToggleMinimize={() => setConfMinimized((v) => !v)}
           currentUser={{
             username: user.username,
             displayName: profile.displayName || user.username
           }}
-          onClose={() => setActiveConference(null)}
+          onClose={() => {
+            setConfMinimized(false);
+            setActiveConference(null);
+          }}
         />
+      )}
+
+      {/* FLOATING CONFERENCE POP-UP (WHEN MINIMIZED) */}
+      {activeConference && confMinimized && (
+        <div
+          className={`fixed bottom-20 right-4 z-50 w-76 rounded-2xl border p-3.5 shadow-2xl flex items-center justify-between gap-3 ${cardSurface}`}
+        >
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5">
+              <span className="w-2 h-2 rounded-full bg-[#0B996E] animate-pulse shrink-0" />
+              <span className={`text-xs font-bold truncate ${textPrimary}`}>
+                {activeConference.title}
+              </span>
+            </div>
+            <div className={`text-[11px] truncate mt-0.5 ${textMuted}`}>
+              {activeConference.callType === 'video' ? 'Video' : 'Voice'} Conference • Minimized
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setConfMinimized(false)}
+              className={`px-3 py-1.5 rounded-full text-[11px] font-semibold cursor-pointer ${primaryPillBtn}`}
+            >
+              Expand
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setConfMinimized(false);
+                setActiveConference(null);
+              }}
+              className="px-2.5 py-1.5 rounded-full bg-red-600 hover:bg-red-700 text-white text-[11px] font-semibold cursor-pointer"
+            >
+              Leave
+            </button>
+          </div>
+        </div>
       )}
     </div>
   );

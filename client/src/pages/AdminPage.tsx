@@ -1,9 +1,9 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { io, type Socket } from 'socket.io-client';
 import {
   Shield,
   Lock,
   Users,
-  Activity,
   MessageSquare,
   Radio,
   Search,
@@ -16,11 +16,21 @@ import {
   CheckCircle2,
   Ban,
   Trash2,
-  ArrowLeft
+  ArrowLeft,
+  Sun,
+  Moon,
+  Monitor,
+  Fingerprint,
+  Terminal,
+  PauseCircle,
+  PlayCircle,
+  Flag,
+  ShieldCheck
 } from 'lucide-react';
+import XongjogLogo from '../components/XongjogLogo';
 
 interface AdminProfile {
-  id?: string;
+  id?: string | number;
   _id?: string;
   username: string;
   displayName?: string;
@@ -28,13 +38,16 @@ interface AdminProfile {
 }
 
 interface ManagedUser {
-  id?: string;
+  id?: string | number;
   _id?: string;
   username: string;
   displayName?: string;
   role: 'user' | 'admin';
   status?: 'active' | 'suspended';
+  isBanned?: boolean;
+  online?: boolean;
   isOnline?: boolean;
+  keyFingerprint?: string;
   createdAt?: string;
 }
 
@@ -46,7 +59,7 @@ interface AdminStats {
 }
 
 interface AuditEntry {
-  id?: string;
+  id?: string | number;
   _id?: string;
   event: string;
   actor?: string;
@@ -54,22 +67,111 @@ interface AuditEntry {
   createdAt: string;
 }
 
+interface EncryptedRecord {
+  id: number;
+  packet_id: string;
+  chat_type: string;
+  sender: string;
+  receiver: string;
+  seq_num: number;
+  msg_kind: string;
+  iv: string;
+  ciphertext: string;
+  sha256_hash: string;
+  was_tampered?: boolean;
+  created_at: string;
+}
+
+interface AdminReportItem {
+  id: number;
+  reporter_username: string;
+  target_type: 'user' | 'group' | 'room';
+  target_id: string;
+  target_label: string;
+  category: string;
+  details: string;
+  packet_id?: string | null;
+  evidence_verified?: boolean;
+  status: string;
+  auto_action?: string;
+  unique_count?: number;
+  created_at: string;
+}
+
+interface SnifferFrame {
+  timestamp: string;
+  type: string;
+  packetId?: string;
+  sender?: string;
+  receiver?: string;
+  summary?: string;
+}
+
+type ThemeMode = 'light' | 'dark' | 'system';
+
+const THEME_STORAGE_KEY = 'xongjog_theme';
+
+const BREVO_LIGHT_CANVAS: React.CSSProperties = {
+  backgroundColor: '#FAF9F5',
+  backgroundImage: 'radial-gradient(rgba(11, 153, 110, 0.08) 1px, transparent 1px)',
+  backgroundSize: '24px 24px'
+};
+
+const BREVO_DARK_CANVAS: React.CSSProperties = {
+  backgroundColor: '#101414',
+  backgroundImage: 'radial-gradient(rgba(16, 185, 129, 0.09) 1px, transparent 1px)',
+  backgroundSize: '24px 24px'
+};
+
 export default function AdminPage() {
-  const [token, setToken] = useState<string | null>(() => sessionStorage.getItem('cw_admin_token'));
+  const [token, setToken] = useState<string | null>(() =>
+    sessionStorage.getItem('cw_admin_token')
+  );
   const [adminUser, setAdminUser] = useState<AdminProfile | null>(() => {
     const raw = sessionStorage.getItem('cw_admin_user');
     return raw ? JSON.parse(raw) : null;
   });
 
+  // Theme State (synced with Xongjog main app)
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
+    return 'light';
+  });
+  const [systemDark, setSystemDark] = useState<boolean>(() =>
+    typeof window !== 'undefined'
+      ? window.matchMedia('(prefers-color-scheme: dark)').matches
+      : false
+  );
+
+  useEffect(() => {
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = (e: MediaQueryListEvent) => setSystemDark(e.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  useEffect(() => {
+    localStorage.setItem(THEME_STORAGE_KEY, themeMode);
+  }, [themeMode]);
+
+  const isDark = themeMode === 'dark' || (themeMode === 'system' && systemDark);
+  const canvasStyle = isDark ? BREVO_DARK_CANVAS : BREVO_LIGHT_CANVAS;
+
+  const cycleTheme = () => {
+    setThemeMode((prev) => (prev === 'light' ? 'dark' : prev === 'dark' ? 'system' : 'light'));
+  };
+
   // Admin Login State
-  const [username, setUsername] = useState('');
+  const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
   const [showPass, setShowPass] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState('');
 
   // Dashboard State
-  const [tab, setTab] = useState<'users' | 'audit'>('users');
+  const [tab, setTab] = useState<'users' | 'reports' | 'packets' | 'audit' | 'sniffer'>('users');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'suspended' | 'online'>('all');
   const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(false);
   const [dashError, setDashError] = useState('');
@@ -80,7 +182,17 @@ export default function AdminPage() {
     totalGroups: 0
   });
   const [users, setUsers] = useState<ManagedUser[]>([]);
+  const [reports, setReports] = useState<AdminReportItem[]>([]);
   const [logs, setLogs] = useState<AuditEntry[]>([]);
+  const [records, setRecords] = useState<EncryptedRecord[]>([]);
+
+  // Live SOC Sniffer & MITM Simulator State
+  const socketRef = useRef<Socket | null>(null);
+  const [snifferFrames, setSnifferFrames] = useState<SnifferFrame[]>([]);
+  const [holdMode, setHoldMode] = useState(false);
+  const [heldPackets, setHeldPackets] = useState<
+    { packetId: string; sender: string; receiver: string; seqNum: number; ciphertext: string }[]
+  >([]);
 
   const fetchAdminData = useCallback(async (authToken: string) => {
     setLoading(true);
@@ -88,10 +200,12 @@ export default function AdminPage() {
     const headers = { Authorization: `Bearer ${authToken}` };
 
     try {
-      const [statsRes, usersRes, logsRes] = await Promise.allSettled([
+      const [statsRes, usersRes, reportsRes, logsRes, auditRes] = await Promise.allSettled([
         fetch('/api/admin/stats', { headers }),
         fetch('/api/admin/users', { headers }),
-        fetch('/api/admin/logs', { headers })
+        fetch('/api/admin/reports', { headers }),
+        fetch('/api/admin/logs', { headers }),
+        fetch('/api/admin/audit', { headers })
       ]);
 
       if (statsRes.status === 'fulfilled' && statsRes.value.ok) {
@@ -106,12 +220,29 @@ export default function AdminPage() {
 
       if (usersRes.status === 'fulfilled' && usersRes.value.ok) {
         const u = await usersRes.value.json();
-        setUsers(Array.isArray(u) ? u : u.users ?? []);
+        const rawList: ManagedUser[] = Array.isArray(u) ? u : u.users ?? [];
+        setUsers(
+          rawList.map((item) => ({
+            ...item,
+            status: item.status || (item.isBanned ? 'suspended' : 'active'),
+            online: Boolean(item.online ?? item.isOnline)
+          }))
+        );
+      }
+
+      if (reportsRes.status === 'fulfilled' && reportsRes.value.ok) {
+        const r = await reportsRes.value.json();
+        setReports(Array.isArray(r.reports) ? r.reports : []);
       }
 
       if (logsRes.status === 'fulfilled' && logsRes.value.ok) {
         const l = await logsRes.value.json();
         setLogs(Array.isArray(l) ? l : l.logs ?? []);
+      }
+
+      if (auditRes.status === 'fulfilled' && auditRes.value.ok) {
+        const a = await auditRes.value.json();
+        setRecords(Array.isArray(a.records) ? a.records : []);
       }
     } catch {
       setDashError('Failed to synchronize admin telemetry from server.');
@@ -121,10 +252,59 @@ export default function AdminPage() {
   }, []);
 
   useEffect(() => {
-    if (token) {
-      fetchAdminData(token);
-    }
+    if (!token) return;
+    fetchAdminData(token);
+    const timer = window.setInterval(() => fetchAdminData(token), 15000);
+    return () => window.clearInterval(timer);
   }, [token, fetchAdminData]);
+
+  // Connect Admin SOC Socket for Real-Time Sniffer, Presence & Incoming Reports
+  useEffect(() => {
+    if (!token || !adminUser) return;
+    const socket = io({
+      auth: { token },
+      transports: ['websocket']
+    });
+    socketRef.current = socket;
+
+    socket.on('mitm_status', ({ holdMode: hm }: { holdMode: boolean }) => {
+      setHoldMode(Boolean(hm));
+    });
+
+    socket.on('sniffer_event', (ev: SnifferFrame) => {
+      setSnifferFrames((prev) => [ev, ...prev.slice(0, 49)]);
+    });
+
+    socket.on('reports_updated', () => {
+      fetchAdminData(token);
+    });
+
+    socket.on(
+      'sniffer_packet_held',
+      (pkt: {
+        packetId: string;
+        sender: string;
+        receiver: string;
+        seqNum: number;
+        ciphertext: string;
+      }) => {
+        setHeldPackets((prev) => [pkt, ...prev]);
+      }
+    );
+
+    socket.on(
+      'presence_update',
+      ({ username: uname, online }: { username: string; online: boolean }) => {
+        setUsers((prev) =>
+          prev.map((u) => (u.username === uname ? { ...u, online, isOnline: online } : u))
+        );
+      }
+    );
+
+    return () => {
+      socket.disconnect();
+    };
+  }, [token, adminUser, fetchAdminData]);
 
   async function handleAdminLogin(e: React.FormEvent) {
     e.preventDefault();
@@ -164,24 +344,27 @@ export default function AdminPage() {
 
   async function handleToggleStatus(target: ManagedUser) {
     if (!token) return;
-    const uid = target.id || target._id;
-    if (!uid) return;
     const nextStatus = target.status === 'suspended' ? 'active' : 'suspended';
+    const nextBanned = nextStatus === 'suspended';
 
     setUsers((prev) =>
-      prev.map((u) => ((u.id || u._id) === uid ? { ...u, status: nextStatus } : u))
+      prev.map((u) =>
+        u.username === target.username
+          ? { ...u, status: nextStatus, isBanned: nextBanned }
+          : u
+      )
     );
 
     try {
-      const res = await fetch(`/api/admin/users/${uid}/status`, {
+      await fetch(`/api/admin/users/${encodeURIComponent(target.username)}/status`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`
         },
-        body: JSON.stringify({ status: nextStatus })
+        body: JSON.stringify({ status: nextStatus, isBanned: nextBanned })
       });
-      if (!res.ok) fetchAdminData(token);
+      fetchAdminData(token);
     } catch {
       fetchAdminData(token);
     }
@@ -189,41 +372,114 @@ export default function AdminPage() {
 
   async function handleDeleteUser(target: ManagedUser) {
     if (!token) return;
-    const uid = target.id || target._id;
-    if (!uid) return;
-    if (!window.confirm(`Permanently delete @${target.username} and their encrypted vault?`)) return;
+    if (!window.confirm(`Permanently delete @${target.username} and revoke their access?`)) {
+      return;
+    }
 
     try {
-      const res = await fetch(`/api/admin/users/${uid}`, {
+      const res = await fetch(`/api/admin/users/${encodeURIComponent(target.username)}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token}` }
       });
       if (res.ok) {
-        setUsers((prev) => prev.filter((u) => (u.id || u._id) !== uid));
+        setUsers((prev) => prev.filter((u) => u.username !== target.username));
+        fetchAdminData(token);
+      } else {
+        const err = await res.json().catch(() => ({}));
+        setDashError(err.error || 'Could not delete user.');
       }
     } catch {
       setDashError('Could not delete user.');
     }
   }
 
-  // 1. ADMIN LOGIN GATE
+  async function handleResolveReport(reportId: number, action: 'confirm_ban' | 'dismiss_false') {
+    if (!token) return;
+    try {
+      const res = await fetch(`/api/admin/reports/${reportId}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({ action })
+      });
+      if (res.ok) {
+        fetchAdminData(token);
+      }
+    } catch {
+      setDashError('Failed to update report status.');
+    }
+  }
+
+  const cardSurface = isDark
+    ? 'bg-[#151919] border-[#242B2B]'
+    : 'bg-white border-[#E7E7E1]';
+  const subSurface = isDark
+    ? 'bg-[#0E1111] border-[#252C2C]'
+    : 'bg-[#FAF9F5] border-[#E7E7E1]';
+  const borderClass = isDark ? 'border-[#242B2B]' : 'border-[#EAEAE4]';
+  const textPrimary = isDark ? 'text-zinc-100' : 'text-[#1B1B1B]';
+  const textMuted = isDark ? 'text-zinc-400' : 'text-[#64686E]';
+  const iconBtn = isDark
+    ? 'bg-[#1B2121] border-[#2A3232] text-zinc-300 hover:text-white hover:border-[#0B996E]/60'
+    : 'bg-[#F5F5F0] border-[#E5E5DF] text-[#3F434A] hover:text-[#1B1B1B] hover:bg-[#ECECE5]';
+
+  // 1. XONGJOG EMERALD ADMIN LOGIN GATE
   if (!token || !adminUser) {
     return (
-      <div className="min-h-screen bg-[#070b14] text-slate-100 flex items-center justify-center p-6">
-        <div className="w-full max-w-md bg-[#0f1626] border border-slate-800 rounded-2xl p-7 shadow-2xl">
-          <div className="flex items-center gap-3 mb-6">
-            <div className="w-11 h-11 rounded-xl bg-gradient-to-br from-sky-400 to-indigo-600 flex items-center justify-center shadow-lg shadow-sky-500/20">
-              <Shield className="w-5 h-5 text-white" />
+      <div
+        style={canvasStyle}
+        className={`fixed inset-0 overflow-y-auto flex items-center justify-center p-4 sm:p-6 transition-colors duration-300 ${
+          isDark ? 'text-zinc-100' : 'text-[#1B1B1B]'
+        }`}
+      >
+        <div
+          className={`w-full max-w-md my-auto rounded-3xl border p-7 sm:p-8 shadow-[0_12px_40px_rgba(11,153,110,0.08)] ${cardSurface}`}
+        >
+          <div className="flex items-center justify-between gap-3 mb-6">
+            <div className="flex items-center gap-3">
+              <XongjogLogo />
+              <div>
+                <div className="flex items-center gap-1.5">
+                  <h1 className="text-lg font-bold tracking-tight text-[#0B996E]">
+                    Xongjog Admin
+                  </h1>
+                  <span
+                    className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
+                      isDark
+                        ? 'bg-[#1F2727] text-emerald-300'
+                        : 'bg-[#EFECE1] text-[#524B38]'
+                    }`}
+                  >
+                    সংযোগ
+                  </span>
+                </div>
+                <p className={`text-[11px] font-mono ${textMuted}`}>
+                  ZERO-KNOWLEDGE CONTROL PLANE
+                </p>
+              </div>
             </div>
-            <div>
-              <h1 className="text-lg font-bold tracking-tight">CipherWire Admin</h1>
-              <p className="text-[11px] font-mono text-sky-400">ZERO-KNOWLEDGE CONTROL PLANE</p>
-            </div>
+
+            <button
+              type="button"
+              onClick={cycleTheme}
+              title={`Theme: ${themeMode.toUpperCase()}`}
+              className={`w-9 h-9 rounded-full border flex items-center justify-center cursor-pointer transition ${iconBtn}`}
+            >
+              {themeMode === 'light' ? (
+                <Sun className="w-4 h-4 text-amber-500" />
+              ) : themeMode === 'dark' ? (
+                <Moon className="w-4 h-4 text-emerald-400" />
+              ) : (
+                <Monitor className="w-4 h-4 text-[#5B5CE6]" />
+              )}
+            </button>
           </div>
 
           <form onSubmit={handleAdminLogin} className="space-y-4">
             <div>
-              <label className="block text-xs font-semibold text-slate-400 mb-1.5">
+              <label className={`block text-xs font-semibold mb-1.5 ${textMuted}`}>
                 Admin Username
               </label>
               <input
@@ -233,12 +489,12 @@ export default function AdminPage() {
                 placeholder="admin"
                 autoComplete="username"
                 required
-                className="w-full px-3.5 py-2.5 rounded-xl bg-[#070b14] border border-slate-700/80 text-sm focus:outline-none focus:border-sky-400"
+                className={`w-full h-11 px-4 rounded-xl border text-sm focus:outline-none focus:border-[#0B996E] ${subSurface} ${textPrimary}`}
               />
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-slate-400 mb-1.5">
+              <label className={`block text-xs font-semibold mb-1.5 ${textMuted}`}>
                 Password
               </label>
               <div className="relative">
@@ -249,12 +505,12 @@ export default function AdminPage() {
                   placeholder="Enter admin password"
                   autoComplete="current-password"
                   required
-                  className="w-full px-3.5 py-2.5 pr-10 rounded-xl bg-[#070b14] border border-slate-700/80 text-sm focus:outline-none focus:border-sky-400"
+                  className={`w-full h-11 px-4 pr-11 rounded-xl border text-sm focus:outline-none focus:border-[#0B996E] ${subSurface} ${textPrimary}`}
                 />
                 <button
                   type="button"
                   onClick={() => setShowPass((p) => !p)}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 cursor-pointer"
+                  className={`absolute right-3.5 top-1/2 -translate-y-1/2 cursor-pointer ${textMuted} hover:text-[#0B996E]`}
                 >
                   {showPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                 </button>
@@ -264,9 +520,13 @@ export default function AdminPage() {
             <button
               type="submit"
               disabled={authLoading}
-              className="w-full py-3 rounded-xl bg-gradient-to-r from-sky-500 to-indigo-600 hover:opacity-95 text-white font-semibold text-sm flex items-center justify-center gap-2 transition disabled:opacity-50 cursor-pointer"
+              className="w-full h-11 rounded-full bg-[#0B996E] hover:bg-[#0EA97A] text-white font-semibold text-sm flex items-center justify-center gap-2 transition disabled:opacity-50 cursor-pointer shadow-md shadow-[#0B996E]/20"
             >
-              {authLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Lock className="w-4 h-4" />}
+              {authLoading ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Lock className="w-4 h-4" />
+              )}
               {authLoading ? 'Verifying Credentials...' : 'Sign In to Admin Console'}
             </button>
           </form>
@@ -274,173 +534,272 @@ export default function AdminPage() {
           {authError && (
             <div
               role="alert"
-              className="mt-4 p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-red-300 text-xs flex items-start gap-2"
+              className="mt-4 p-3 rounded-2xl bg-red-500/10 border border-red-500/30 text-red-500 text-xs flex items-start gap-2"
             >
-              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-400" />
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
               <span>{authError}</span>
             </div>
           )}
 
-          <div className="mt-6 pt-4 border-t border-slate-800/80 flex items-center justify-between text-xs text-slate-400">
-            <a href="/" className="inline-flex items-center gap-1.5 text-sky-400 hover:text-sky-300">
+          <div
+            className={`mt-6 pt-4 border-t flex items-center justify-between text-xs ${borderClass} ${textMuted}`}
+          >
+            <a
+              href="/"
+              className="inline-flex items-center gap-1.5 font-semibold text-[#0B996E] hover:underline"
+            >
               <ArrowLeft className="w-3.5 h-3.5" /> Back to User Portal
             </a>
-            <span className="font-mono text-[11px] text-slate-500">Metadata Only</span>
+            <span className="font-mono text-[11px]">Metadata Only</span>
           </div>
         </div>
       </div>
     );
   }
 
-  // 2. ADMIN DASHBOARD
-  const filteredUsers = users.filter(
-    (u) =>
+  // 2. XONGJOG EMERALD ADMIN DASHBOARD
+  const filteredUsers = users.filter((u) => {
+    const matchesQuery =
       u.username.toLowerCase().includes(search.toLowerCase()) ||
-      (u.displayName || '').toLowerCase().includes(search.toLowerCase())
-  );
+      (u.displayName || '').toLowerCase().includes(search.toLowerCase());
+    if (!matchesQuery) return false;
+    if (statusFilter === 'active') return u.status !== 'suspended';
+    if (statusFilter === 'suspended') return u.status === 'suspended';
+    if (statusFilter === 'online') return Boolean(u.online);
+    return true;
+  });
+
+  const liveOnlineCount = users.filter((u) => u.role !== 'admin' && u.online).length;
+  const openReportsCount = reports.filter((r) => r.status === 'open').length;
 
   return (
-    <div className="min-h-screen bg-[#070b14] text-slate-100">
-      <header className="px-6 py-4 border-b border-slate-800 bg-[#0f1626] flex items-center justify-between gap-4">
-        <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-sky-400 to-indigo-600 flex items-center justify-center">
-            <Shield className="w-4 h-4 text-white" />
+    <div
+      style={canvasStyle}
+      className={`fixed inset-0 overflow-y-auto overflow-x-hidden transition-colors duration-300 ${
+        isDark ? 'text-zinc-100' : 'text-[#1B1B1B]'
+      }`}
+    >
+      <header
+        className={`sticky top-0 z-20 px-4 sm:px-6 py-3.5 border-b backdrop-blur-md ${
+          isDark ? 'bg-[#151919]/90 border-[#242B2B]' : 'bg-white/90 border-[#E7E7E1]'
+        }`}
+      >
+        <div className="max-w-6xl mx-auto flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <XongjogLogo />
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h1 className="font-bold text-base tracking-tight text-[#0B996E] truncate">
+                  Xongjog Admin Console
+                </h1>
+                <span
+                  className={`hidden sm:inline-block text-[10px] font-semibold px-2 py-0.5 rounded-full ${
+                    isDark
+                      ? 'bg-[#1F2727] text-emerald-300'
+                      : 'bg-[#EFECE1] text-[#524B38]'
+                  }`}
+                >
+                  সংযোগ SOC
+                </span>
+              </div>
+              <p className={`text-[11px] font-mono truncate ${textMuted}`}>
+                Signed in as @{adminUser.username} • Zero-Knowledge Enforced
+              </p>
+            </div>
           </div>
-          <div>
-            <h1 className="font-bold text-base leading-tight">CipherWire Pro — Admin Console</h1>
-            <p className="text-[11px] font-mono text-slate-400">
-              Signed in as @{adminUser.username} • Zero-Knowledge Enforced
-            </p>
-          </div>
-        </div>
 
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => fetchAdminData(token)}
-            className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            Refresh
-          </button>
-          <button
-            type="button"
-            onClick={handleLogout}
-            className="px-3 py-2 rounded-xl bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 text-red-300 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-          >
-            <LogOut className="w-3.5 h-3.5" />
-            Sign Out
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={cycleTheme}
+              title={`Theme: ${themeMode.toUpperCase()}`}
+              className={`w-9 h-9 rounded-full border flex items-center justify-center cursor-pointer transition ${iconBtn}`}
+            >
+              {themeMode === 'light' ? (
+                <Sun className="w-4 h-4 text-amber-500" />
+              ) : themeMode === 'dark' ? (
+                <Moon className="w-4 h-4 text-emerald-400" />
+              ) : (
+                <Monitor className="w-4 h-4 text-[#5B5CE6]" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => fetchAdminData(token)}
+              className={`h-9 px-3.5 rounded-full border text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition ${iconBtn}`}
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-[#0B996E]' : ''}`} />
+              <span className="hidden sm:inline">Refresh</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="h-9 px-3.5 rounded-full bg-red-500/15 hover:bg-red-600 text-red-500 hover:text-white border border-red-500/30 text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Sign Out</span>
+            </button>
+          </div>
         </div>
       </header>
 
-      <main className="max-w-6xl mx-auto p-6 space-y-6">
+      <main className="max-w-6xl mx-auto p-4 sm:p-6 pb-20 space-y-6">
         {/* Zero-Knowledge Notice */}
-        <div className="p-4 rounded-2xl bg-sky-500/10 border border-sky-500/25 flex items-center gap-3 text-xs text-sky-200">
-          <Lock className="w-4 h-4 text-sky-400 shrink-0" />
+        <div
+          className={`p-4 rounded-2xl border flex items-center gap-3 text-xs ${
+            isDark
+              ? 'bg-[#0B996E]/15 border-[#0B996E]/35 text-emerald-200'
+              : 'bg-[#ECFDF5] border-[#A7F3D0] text-[#065F46]'
+          }`}
+        >
+          <Shield className="w-4 h-4 text-[#0B996E] shrink-0" />
           <span>
-            <strong>Zero-Knowledge Guarantee:</strong> All direct messages, group chats, and P2P
-            file streams remain encrypted end-to-end (RSA-2048 + AES-256-GCM). Administrators can
-            only audit account metadata and system health.
+            <strong>Zero-Knowledge Guarantee:</strong> All direct messages, group chats,
+            and P2P file streams remain encrypted end-to-end (RSA-2048 + AES-256-GCM).
+            Automated moderation enforces 5+ community reports and verified critical alerts.
           </span>
         </div>
 
         {dashError && (
-          <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-red-300 text-xs">
+          <div className="p-3 rounded-2xl bg-red-500/10 border border-red-500/30 text-red-500 text-xs">
             {dashError}
           </div>
         )}
 
         {/* KPI Cards */}
-        <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          <div className="p-5 rounded-2xl bg-[#0f1626] border border-slate-800">
-            <div className="flex items-center justify-between text-xs text-slate-400">
+        <section className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+          <div className={`p-5 rounded-2xl border shadow-2xs ${cardSurface}`}>
+            <div className={`flex items-center justify-between text-xs ${textMuted}`}>
               <span>Registered Identities</span>
-              <Users className="w-4 h-4 text-sky-400" />
+              <Users className="w-4 h-4 text-[#0B996E]" />
             </div>
-            <p className="text-3xl font-bold mt-2">{stats.totalUsers || users.length}</p>
+            <p className={`text-2xl sm:text-3xl font-bold mt-2 ${textPrimary}`}>
+              {users.length || stats.totalUsers}
+            </p>
           </div>
 
-          <div className="p-5 rounded-2xl bg-[#0f1626] border border-slate-800">
-            <div className="flex items-center justify-between text-xs text-slate-400">
+          <div className={`p-5 rounded-2xl border shadow-2xs ${cardSurface}`}>
+            <div className={`flex items-center justify-between text-xs ${textMuted}`}>
               <span>Active Connections</span>
-              <Radio className="w-4 h-4 text-emerald-400" />
+              <Radio className="w-4 h-4 text-emerald-500" />
             </div>
-            <p className="text-3xl font-bold mt-2">{stats.onlineUsers}</p>
+            <p className="text-2xl sm:text-3xl font-bold mt-2 text-[#0B996E]">
+              {liveOnlineCount || stats.onlineUsers}
+            </p>
           </div>
 
-          <div className="p-5 rounded-2xl bg-[#0f1626] border border-slate-800">
-            <div className="flex items-center justify-between text-xs text-slate-400">
-              <span>Encrypted Packets Stored</span>
-              <MessageSquare className="w-4 h-4 text-indigo-400" />
+          <div className={`p-5 rounded-2xl border shadow-2xs ${cardSurface}`}>
+            <div className={`flex items-center justify-between text-xs ${textMuted}`}>
+              <span>Encrypted Packets</span>
+              <MessageSquare className="w-4 h-4 text-[#5B5CE6]" />
             </div>
-            <p className="text-3xl font-bold mt-2">{stats.totalMessages}</p>
+            <p className={`text-2xl sm:text-3xl font-bold mt-2 ${textPrimary}`}>
+              {stats.totalMessages}
+            </p>
           </div>
 
-          <div className="p-5 rounded-2xl bg-[#0f1626] border border-slate-800">
-            <div className="flex items-center justify-between text-xs text-slate-400">
-              <span>Encrypted Rooms / Groups</span>
-              <Activity className="w-4 h-4 text-amber-400" />
+          <div className={`p-5 rounded-2xl border shadow-2xs ${cardSurface}`}>
+            <div className={`flex items-center justify-between text-xs ${textMuted}`}>
+              <span>Safety Reports</span>
+              <Flag className="w-4 h-4 text-amber-500" />
             </div>
-            <p className="text-3xl font-bold mt-2">{stats.totalGroups}</p>
+            <p className="text-2xl sm:text-3xl font-bold mt-2 text-amber-500">
+              {reports.length}
+            </p>
           </div>
         </section>
 
-        {/* Tabs & Filter */}
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="flex gap-1.5 p-1 rounded-xl bg-[#0f1626] border border-slate-800">
-            <button
-              type="button"
-              onClick={() => setTab('users')}
-              className={`px-4 py-2 rounded-lg text-xs font-semibold cursor-pointer transition ${
-                tab === 'users' ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              Users ({users.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab('audit')}
-              className={`px-4 py-2 rounded-lg text-xs font-semibold cursor-pointer transition ${
-                tab === 'audit' ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              Security Audit Logs
-            </button>
+        {/* Navigation Tabs & Filters */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2 flex-wrap">
+            <div className={`flex gap-1 p-1 rounded-2xl border ${cardSurface}`}>
+              {(
+                [
+                  { id: 'users', label: `Users (${users.length})` },
+                  {
+                    id: 'reports',
+                    label: openReportsCount > 0 ? `Reports (${openReportsCount} open)` : `Reports (${reports.length})`
+                  },
+                  { id: 'packets', label: `Ciphertext Audit (${records.length})` },
+                  { id: 'audit', label: `Security Logs (${logs.length})` },
+                  { id: 'sniffer', label: 'Live SOC Sniffer' }
+                ] as const
+              ).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setTab(item.id)}
+                  className={`px-3.5 py-2 rounded-xl text-xs font-semibold cursor-pointer transition ${
+                    tab === item.id
+                      ? 'bg-[#0B996E] text-white shadow-xs'
+                      : `${textMuted} hover:text-[#0B996E]`
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+
+            {tab === 'users' && (
+              <div className={`flex gap-1 p-1 rounded-2xl border text-xs ${cardSurface}`}>
+                {(['all', 'online', 'active', 'suspended'] as const).map((f) => (
+                  <button
+                    key={f}
+                    type="button"
+                    onClick={() => setStatusFilter(f)}
+                    className={`px-3 py-1.5 rounded-xl capitalize cursor-pointer transition ${
+                      statusFilter === f
+                        ? isDark
+                          ? 'bg-[#0B996E]/20 text-emerald-300 font-semibold'
+                          : 'bg-[#DCFCE7] text-[#065F46] font-semibold'
+                        : textMuted
+                    }`}
+                  >
+                    {f}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           {tab === 'users' && (
             <div className="relative w-full sm:w-72">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <Search
+                className={`w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 ${textMuted}`}
+              />
               <input
                 type="search"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Search @username or name..."
-                className="w-full pl-9 pr-3 py-2 rounded-xl bg-[#0f1626] border border-slate-800 text-xs focus:outline-none focus:border-sky-400"
+                className={`w-full h-10 pl-9 pr-3 rounded-full border text-xs focus:outline-none focus:border-[#0B996E] ${cardSurface} ${textPrimary}`}
               />
             </div>
           )}
         </div>
 
-        {/* Users Table */}
-        {tab === 'users' ? (
-          <section className="rounded-2xl bg-[#0f1626] border border-slate-800 overflow-x-auto">
+        {/* TAB 1: USERS TABLE */}
+        {tab === 'users' && (
+          <section className={`rounded-3xl border overflow-x-auto shadow-2xs ${cardSurface}`}>
             <table className="w-full text-left text-xs">
-              <thead className="bg-slate-900/70 text-slate-400 uppercase font-mono">
+              <thead
+                className={`uppercase font-mono border-b ${borderClass} ${
+                  isDark ? 'bg-[#0E1111] text-zinc-400' : 'bg-[#FAF9F5] text-[#64686E]'
+                }`}
+              >
                 <tr>
                   <th className="px-5 py-3.5">Identity</th>
-                  <th className="px-5 py-3.5">Role</th>
+                  <th className="px-5 py-3.5">RSA-2048 Key</th>
                   <th className="px-5 py-3.5">Status</th>
                   <th className="px-5 py-3.5">Joined</th>
                   <th className="px-5 py-3.5 text-right">Controls</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/80">
+              <tbody className={`divide-y ${isDark ? 'divide-[#242B2B]' : 'divide-[#EAEAE4]'}`}>
                 {filteredUsers.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="px-5 py-8 text-center text-slate-500">
-                      {loading ? 'Loading directory...' : 'No user accounts found.'}
+                    <td colSpan={5} className={`px-5 py-10 text-center ${textMuted}`}>
+                      {loading ? 'Loading directory...' : 'No user accounts match this filter.'}
                     </td>
                   </tr>
                 ) : (
@@ -448,20 +807,53 @@ export default function AdminPage() {
                     const uid = u.id || u._id || u.username;
                     const suspended = u.status === 'suspended';
                     return (
-                      <tr key={uid} className="hover:bg-slate-800/30">
+                      <tr
+                        key={uid}
+                        className={isDark ? 'hover:bg-white/[0.02]' : 'hover:bg-[#FAF9F5]'}
+                      >
                         <td className="px-5 py-3.5">
-                          <div className="font-semibold text-slate-100">
-                            {u.displayName || u.username}
+                          <div className="flex items-center gap-2.5">
+                            <div
+                              className={`relative w-9 h-9 rounded-full flex items-center justify-center font-bold text-xs shrink-0 ${
+                                isDark
+                                  ? 'bg-[#1D2A26] text-emerald-300'
+                                  : 'bg-[#DCFCE7] text-[#065F46]'
+                              }`}
+                            >
+                              {(u.displayName || u.username).charAt(0).toUpperCase()}
+                              <span
+                                className={`absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full border-2 ${
+                                  isDark ? 'border-[#151919]' : 'border-white'
+                                } ${u.online ? 'bg-[#0B996E]' : 'bg-zinc-400'}`}
+                              />
+                            </div>
+                            <div>
+                              <div className={`font-semibold ${textPrimary}`}>
+                                {u.displayName || u.username}{' '}
+                                {u.role === 'admin' && (
+                                  <span className="ml-1 px-1.5 py-0.5 rounded-full bg-[#EFECE1] text-[#524B38] text-[9px] font-bold">
+                                    ADMIN
+                                  </span>
+                                )}
+                              </div>
+                              <div className={`font-mono text-[11px] ${textMuted}`}>
+                                @{u.username} • {u.online ? 'Online' : 'Offline'}
+                              </div>
+                            </div>
                           </div>
-                          <div className="text-slate-400 font-mono">@{u.username}</div>
                         </td>
-                        <td className="px-5 py-3.5 capitalize">{u.role}</td>
+                        <td className={`px-5 py-3.5 font-mono text-[11px] ${textMuted}`}>
+                          <span className="inline-flex items-center gap-1">
+                            <Fingerprint className="w-3.5 h-3.5 text-[#0B996E]" />
+                            {u.keyFingerprint || 'VERIFIED'}
+                          </span>
+                        </td>
                         <td className="px-5 py-3.5">
                           <span
-                            className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full font-semibold ${
+                            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full font-semibold ${
                               suspended
-                                ? 'bg-red-500/15 text-red-300'
-                                : 'bg-emerald-500/15 text-emerald-300'
+                                ? 'bg-red-500/15 text-red-500'
+                                : 'bg-[#0B996E]/15 text-[#0B996E]'
                             }`}
                           >
                             {suspended ? (
@@ -472,7 +864,7 @@ export default function AdminPage() {
                             {suspended ? 'Suspended' : 'Active'}
                           </span>
                         </td>
-                        <td className="px-5 py-3.5 text-slate-400">
+                        <td className={`px-5 py-3.5 ${textMuted}`}>
                           {u.createdAt ? new Date(u.createdAt).toLocaleDateString() : '—'}
                         </td>
                         <td className="px-5 py-3.5 text-right space-x-2">
@@ -481,7 +873,7 @@ export default function AdminPage() {
                               <button
                                 type="button"
                                 onClick={() => handleToggleStatus(u)}
-                                className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                                className={`px-3 py-1.5 rounded-full border text-xs font-semibold cursor-pointer transition ${iconBtn}`}
                               >
                                 {suspended ? 'Restore' : 'Suspend'}
                               </button>
@@ -489,7 +881,7 @@ export default function AdminPage() {
                                 type="button"
                                 onClick={() => handleDeleteUser(u)}
                                 aria-label={`Delete ${u.username}`}
-                                className="p-1.5 rounded-lg bg-red-500/15 hover:bg-red-500/30 text-red-300 cursor-pointer align-middle"
+                                className="p-2 rounded-full bg-red-500/10 hover:bg-red-600 text-red-500 hover:text-white cursor-pointer align-middle transition"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
                               </button>
@@ -503,11 +895,168 @@ export default function AdminPage() {
               </tbody>
             </table>
           </section>
-        ) : (
-          /* Security Audit Table */
-          <section className="rounded-2xl bg-[#0f1626] border border-slate-800 overflow-x-auto">
+        )}
+
+        {/* TAB 2: AUTOMATED TIERED REPORTS QUEUE */}
+        {tab === 'reports' && (
+          <section className={`rounded-3xl border overflow-x-auto shadow-2xs ${cardSurface}`}>
             <table className="w-full text-left text-xs">
-              <thead className="bg-slate-900/70 text-slate-400 uppercase font-mono">
+              <thead
+                className={`uppercase font-mono border-b ${borderClass} ${
+                  isDark ? 'bg-[#0E1111] text-zinc-400' : 'bg-[#FAF9F5] text-[#64686E]'
+                }`}
+              >
+                <tr>
+                  <th className="px-5 py-3.5">Target</th>
+                  <th className="px-5 py-3.5">Category &amp; Proof</th>
+                  <th className="px-5 py-3.5">Reporter &amp; Count</th>
+                  <th className="px-5 py-3.5">Auto Action</th>
+                  <th className="px-5 py-3.5 text-right">Resolution</th>
+                </tr>
+              </thead>
+              <tbody className={`divide-y ${isDark ? 'divide-[#242B2B]' : 'divide-[#EAEAE4]'}`}>
+                {reports.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className={`px-5 py-10 text-center ${textMuted}`}>
+                      No community or critical reports submitted yet.
+                    </td>
+                  </tr>
+                ) : (
+                  reports.map((rpt) => {
+                    const isCritical = ['csam', 'severe_threat'].includes(rpt.category);
+                    return (
+                      <tr key={rpt.id} className={isCritical ? 'bg-red-500/[0.04]' : ''}>
+                        <td className="px-5 py-3.5">
+                          <div className="font-semibold">
+                            {rpt.target_label || rpt.target_id}
+                          </div>
+                          <div className={`font-mono text-[10px] uppercase ${textMuted}`}>
+                            {rpt.target_type} • {rpt.target_id}
+                          </div>
+                        </td>
+                        <td className="px-5 py-3.5 space-y-1">
+                          <span
+                            className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                              isCritical
+                                ? 'bg-red-500/15 text-red-500'
+                                : 'bg-amber-500/15 text-amber-600'
+                            }`}
+                          >
+                            {rpt.category}
+                          </span>
+                          {rpt.evidence_verified && (
+                            <div className="flex items-center gap-1 text-[10px] font-mono text-[#0B996E]">
+                              <ShieldCheck className="w-3 h-3" /> Packet Verified
+                            </div>
+                          )}
+                          {rpt.details && (
+                            <div className={`text-[11px] max-w-xs truncate ${textMuted}`}>
+                              {rpt.details}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-5 py-3.5 font-mono text-[11px]">
+                          <div>By @{rpt.reporter_username}</div>
+                          <div className="text-[#0B996E] font-semibold">
+                            {rpt.unique_count || 1} / 5 unique reports
+                          </div>
+                        </td>
+                        <td className="px-5 py-3.5 font-mono text-[11px]">
+                          <span className="px-2 py-0.5 rounded-full bg-slate-500/15">
+                            {rpt.auto_action || 'NONE'}
+                          </span>
+                        </td>
+                        <td className="px-5 py-3.5 text-right space-x-2">
+                          {rpt.status === 'dismissed' ? (
+                            <span className={`font-mono text-[11px] ${textMuted}`}>
+                              Dismissed (False)
+                            </span>
+                          ) : rpt.status === 'resolved' ? (
+                            <span className="font-mono text-[11px] text-[#0B996E] font-semibold">
+                              Enforced
+                            </span>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleResolveReport(rpt.id, 'confirm_ban')}
+                                className="px-3 py-1.5 rounded-full bg-red-600 hover:bg-red-700 text-white text-[11px] font-semibold cursor-pointer"
+                              >
+                                Confirm Ban
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleResolveReport(rpt.id, 'dismiss_false')}
+                                className={`px-3 py-1.5 rounded-full border text-[11px] font-semibold cursor-pointer ${iconBtn}`}
+                              >
+                                False Report
+                              </button>
+                            </>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </section>
+        )}
+
+        {/* TAB 3: ZERO-KNOWLEDGE CIPHERTEXT AUDIT */}
+        {tab === 'packets' && (
+          <section className={`rounded-3xl border overflow-x-auto shadow-2xs ${cardSurface}`}>
+            <table className="w-full text-left text-xs">
+              <thead
+                className={`uppercase font-mono border-b ${borderClass} ${
+                  isDark ? 'bg-[#0E1111] text-zinc-400' : 'bg-[#FAF9F5] text-[#64686E]'
+                }`}
+              >
+                <tr>
+                  <th className="px-5 py-3.5">Route</th>
+                  <th className="px-5 py-3.5">Seq</th>
+                  <th className="px-5 py-3.5">AES-256-GCM Ciphertext (Unreadable)</th>
+                  <th className="px-5 py-3.5">SHA-256 Integrity</th>
+                </tr>
+              </thead>
+              <tbody className={`divide-y ${isDark ? 'divide-[#242B2B]' : 'divide-[#EAEAE4]'}`}>
+                {records.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className={`px-5 py-10 text-center ${textMuted}`}>
+                      No encrypted packets stored yet.
+                    </td>
+                  </tr>
+                ) : (
+                  records.map((r) => (
+                    <tr key={r.id || r.packet_id}>
+                      <td className="px-5 py-3.5 font-mono">
+                        <span className="text-[#0B996E] font-semibold">@{r.sender}</span> →{' '}
+                        <span>{r.chat_type === 'group' ? `group:${r.receiver}` : `@${r.receiver}`}</span>
+                      </td>
+                      <td className="px-5 py-3.5 font-mono">#{r.seq_num}</td>
+                      <td className={`px-5 py-3.5 font-mono text-[11px] max-w-xs truncate ${textMuted}`}>
+                        {r.ciphertext}
+                      </td>
+                      <td className="px-5 py-3.5 font-mono text-[11px] text-[#5B5CE6]">
+                        {r.sha256_hash?.slice(0, 18)}...
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </section>
+        )}
+
+        {/* TAB 4: SECURITY AUDIT LOGS */}
+        {tab === 'audit' && (
+          <section className={`rounded-3xl border overflow-x-auto shadow-2xs ${cardSurface}`}>
+            <table className="w-full text-left text-xs">
+              <thead
+                className={`uppercase font-mono border-b ${borderClass} ${
+                  isDark ? 'bg-[#0E1111] text-zinc-400' : 'bg-[#FAF9F5] text-[#64686E]'
+                }`}
+              >
                 <tr>
                   <th className="px-5 py-3.5">Event</th>
                   <th className="px-5 py-3.5">Actor</th>
@@ -515,20 +1064,22 @@ export default function AdminPage() {
                   <th className="px-5 py-3.5">Timestamp</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/80">
+              <tbody className={`divide-y ${isDark ? 'divide-[#242B2B]' : 'divide-[#EAEAE4]'}`}>
                 {logs.length === 0 ? (
                   <tr>
-                    <td colSpan={4} className="px-5 py-8 text-center text-slate-500">
+                    <td colSpan={4} className={`px-5 py-10 text-center ${textMuted}`}>
                       No audit events recorded yet.
                     </td>
                   </tr>
                 ) : (
                   logs.map((entry, idx) => (
-                    <tr key={entry.id || entry._id || idx} className="hover:bg-slate-800/30">
-                      <td className="px-5 py-3.5 font-mono text-sky-300">{entry.event}</td>
-                      <td className="px-5 py-3.5">{entry.actor || 'system'}</td>
-                      <td className="px-5 py-3.5 text-slate-300">{entry.details || '—'}</td>
-                      <td className="px-5 py-3.5 text-slate-400">
+                    <tr key={entry.id || entry._id || idx}>
+                      <td className="px-5 py-3.5 font-mono font-semibold text-[#0B996E]">
+                        {entry.event}
+                      </td>
+                      <td className="px-5 py-3.5 font-mono">@{entry.actor || 'system'}</td>
+                      <td className="px-5 py-3.5">{entry.details || '—'}</td>
+                      <td className={`px-5 py-3.5 ${textMuted}`}>
                         {new Date(entry.createdAt).toLocaleString()}
                       </td>
                     </tr>
@@ -536,6 +1087,123 @@ export default function AdminPage() {
                 )}
               </tbody>
             </table>
+          </section>
+        )}
+
+        {/* TAB 5: LIVE SOC PACKET SNIFFER & MITM LAB */}
+        {tab === 'sniffer' && (
+          <section className={`rounded-3xl border p-5 space-y-4 shadow-2xs ${cardSurface}`}>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Terminal className="w-4 h-4 text-[#0B996E]" />
+                <h2 className="font-bold text-sm">Real-Time WebSocket Relay Sniffer</h2>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  socketRef.current?.emit('mitm_set_hold', { enabled: !holdMode })
+                }
+                className={`h-9 px-4 rounded-full text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition ${
+                  holdMode
+                    ? 'bg-amber-500 text-white'
+                    : 'bg-[#0B996E] hover:bg-[#0EA97A] text-white'
+                }`}
+              >
+                {holdMode ? (
+                  <>
+                    <PauseCircle className="w-4 h-4" /> MITM Intercept Hold: ON
+                  </>
+                ) : (
+                  <>
+                    <PlayCircle className="w-4 h-4" /> Enable MITM Intercept Hold
+                  </>
+                )}
+              </button>
+            </div>
+
+            {heldPackets.length > 0 && (
+              <div className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/30 space-y-2">
+                <div className="text-xs font-bold text-amber-600">
+                  Held Packets ({heldPackets.length})
+                </div>
+                {heldPackets.map((pkt) => (
+                  <div
+                    key={pkt.packetId}
+                    className={`p-3 rounded-xl border flex flex-wrap items-center justify-between gap-2 text-xs ${subSurface}`}
+                  >
+                    <span className="font-mono">
+                      Frame #{pkt.seqNum}: @{pkt.sender} → @{pkt.receiver}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          socketRef.current?.emit('mitm_release_packet', {
+                            packetId: pkt.packetId
+                          });
+                          setHeldPackets((prev) =>
+                            prev.filter((p) => p.packetId !== pkt.packetId)
+                          );
+                        }}
+                        className="px-3 py-1 rounded-full bg-[#0B996E] text-white font-semibold cursor-pointer"
+                      >
+                        Forward Clean
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          socketRef.current?.emit('mitm_release_packet', {
+                            packetId: pkt.packetId,
+                            tamperedCiphertext: `${pkt.ciphertext.slice(0, -4)}XXXX`
+                          });
+                          setHeldPackets((prev) =>
+                            prev.filter((p) => p.packetId !== pkt.packetId)
+                          );
+                        }}
+                        className="px-3 py-1 rounded-full bg-amber-600 text-white font-semibold cursor-pointer"
+                      >
+                        Tamper Bits
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          socketRef.current?.emit('mitm_release_packet', {
+                            packetId: pkt.packetId,
+                            drop: true
+                          });
+                          setHeldPackets((prev) =>
+                            prev.filter((p) => p.packetId !== pkt.packetId)
+                          );
+                        }}
+                        className="px-3 py-1 rounded-full bg-red-600 text-white font-semibold cursor-pointer"
+                      >
+                        Drop
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div
+              className={`rounded-2xl border p-3.5 max-h-96 overflow-y-auto space-y-2 font-mono text-xs ${subSurface}`}
+            >
+              {snifferFrames.length === 0 ? (
+                <div className={`py-8 text-center ${textMuted}`}>
+                  Listening for live encrypted frames on the relay...
+                </div>
+              ) : (
+                snifferFrames.map((f, i) => (
+                  <div key={i} className={`pb-2 border-b last:border-b-0 ${borderClass}`}>
+                    <div className="flex items-center justify-between text-[10px] opacity-75">
+                      <span className="text-[#0B996E] font-bold">{f.type}</span>
+                      <span>{new Date(f.timestamp).toLocaleTimeString()}</span>
+                    </div>
+                    <div className="mt-0.5">{f.summary}</div>
+                  </div>
+                ))
+              )}
+            </div>
           </section>
         )}
       </main>

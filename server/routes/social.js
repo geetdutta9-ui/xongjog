@@ -3,7 +3,7 @@
 - PURPOSE: Scalable Social & Messaging REST APIs — Real-Time Profile/Bio Sync,
 -          @username Discovery, Saved Contacts, Offline Encrypted History,
 -          Telegram-Style Group Search, WhatsApp-Style Group Permissions,
--          Sole-Admin Guard, Destroy Group, and Real-Time Stories.
+-          Sole-Admin Guard, Destroy Group, Real-Time Stories, and Automated Reporting.
  */
 
 const express = require('express');
@@ -231,7 +231,7 @@ router.delete('/messages/:packetId', async (req, res) => {
   }
 });
 
-// --- SECTION 3: End-to-End Encrypted Groups (3,000 Capacity, Search, Permissions, Destroy) ---
+// --- SECTION 3: End-to-End Encrypted Groups ---
 router.get('/groups/search', async (req, res) => {
   try {
     const q = req.query.q || '';
@@ -315,7 +315,6 @@ router.post('/groups', async (req, res) => {
   }
 });
 
-// Telegram-style self-request to join a searched group (Admin approves & shares E2EE AES key)
 router.post('/groups/:id/join-request', async (req, res) => {
   try {
     const groupId = Number(req.params.id);
@@ -347,7 +346,6 @@ router.post('/groups/:id/join-request', async (req, res) => {
   }
 });
 
-// Add member (respects Allow Members to Add + Admin Approval)
 router.post('/groups/:id/members', async (req, res) => {
   try {
     const groupId = Number(req.params.id);
@@ -404,7 +402,6 @@ router.post('/groups/:id/members', async (req, res) => {
   }
 });
 
-// Approve pending join request (Owner / Admin only)
 router.post('/groups/:id/requests/:username/approve', async (req, res) => {
   try {
     const groupId = Number(req.params.id);
@@ -427,7 +424,6 @@ router.post('/groups/:id/requests/:username/approve', async (req, res) => {
   }
 });
 
-// Reject pending join request (Owner / Admin only)
 router.delete('/groups/:id/requests/:username', async (req, res) => {
   try {
     const groupId = Number(req.params.id);
@@ -446,7 +442,6 @@ router.delete('/groups/:id/requests/:username', async (req, res) => {
   }
 });
 
-// Promote or Demote Admin (Owner / Admin only)
 router.patch('/groups/:id/members/:username/role', async (req, res) => {
   try {
     const groupId = Number(req.params.id);
@@ -472,7 +467,6 @@ router.patch('/groups/:id/members/:username/role', async (req, res) => {
   }
 });
 
-// Remove a member OR Leave the group (Sole Admin CANNOT leave without another Admin)
 router.delete('/groups/:id/members/:username', async (req, res) => {
   try {
     const groupId = Number(req.params.id);
@@ -520,7 +514,6 @@ router.delete('/groups/:id/members/:username', async (req, res) => {
   }
 });
 
-// Destroy Group Permanently (Owner or Admin only)
 router.delete('/groups/:id', async (req, res) => {
   try {
     const groupId = Number(req.params.id);
@@ -545,7 +538,6 @@ router.delete('/groups/:id', async (req, res) => {
   }
 });
 
-// Update Group Info & Permissions
 router.patch('/groups/:id/settings', async (req, res) => {
   try {
     const groupId = Number(req.params.id);
@@ -667,6 +659,58 @@ router.delete('/statuses/:id', async (req, res) => {
     res.json({ ok: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+// --- SECTION 6: Automated Tiered Reporting (User / Group / Room) ---
+router.post('/reports', async (req, res) => {
+  try {
+    const { targetType, targetId, targetLabel, category, details, packetId } = req.body;
+    const result = await db.createReport({
+      reporterUsername: req.user.username,
+      targetType,
+      targetId,
+      targetLabel,
+      category,
+      details,
+      packetId
+    });
+
+    const revokeUser = req.app.get('revokeUser');
+    if (
+      targetType === 'user' &&
+      (result.autoAction === 'QUARANTINED_CRITICAL' ||
+        result.autoAction === 'AUTO_SUSPENDED_5_REPORTS') &&
+      typeof revokeUser === 'function'
+    ) {
+      revokeUser(String(targetId).trim().toLowerCase());
+    }
+
+    const io = req.app.get('io');
+    if (io) {
+      io.to('admin:soc').emit('reports_updated', {
+        report: result.report,
+        autoAction: result.autoAction
+      });
+    }
+
+    const message =
+      result.autoAction === 'QUARANTINED_CRITICAL'
+        ? 'Critical report verified and account placed in immediate quarantine.'
+        : result.autoAction === 'AUTO_SUSPENDED_5_REPORTS'
+        ? 'Report recorded. Threshold (5+) reached — account automatically suspended.'
+        : result.autoAction === 'FLAGGED_UNVERIFIED_CRITICAL'
+        ? 'Critical report flagged for urgent Admin review.'
+        : `Report submitted (${result.uniqueCount}/5 toward automated action).`;
+
+    res.status(201).json({
+      ok: true,
+      message,
+      autoAction: result.autoAction,
+      uniqueCount: result.uniqueCount
+    });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
   }
 });
 

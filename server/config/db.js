@@ -1,13 +1,14 @@
 /**
 - FILE: server/config/db.js
 - PURPOSE: Normalized PostgreSQL Schema + Query Layer (Neon/Railway Cloud Postgres)
--          with automatic Local In-Memory fallback.
+-          with automatic Local In-Memory fallback & Tiered Automated Moderation.
  */
 
 const { Pool } = require('pg');
 const crypto = require('crypto');
 
 const MAX_GROUP_MEMBERS = 3000;
+const STANDARD_REPORT_THRESHOLD = 5;
 const usePostgres = Boolean(process.env.DATABASE_URL);
 let pool = null;
 
@@ -20,8 +21,9 @@ const mem = {
   groupRequests: [],
   channels: new Map(),
   statuses: [],
+  reports: [],
   events: [],
-  seq: { user: 1, msg: 1, grp: 1, ch: 1, post: 1, st: 1, ev: 1 }
+  seq: { user: 1, msg: 1, grp: 1, ch: 1, post: 1, st: 1, rpt: 1, ev: 1 }
 };
 
 if (usePostgres) {
@@ -177,6 +179,22 @@ async function initDB() {
         viewer_username VARCHAR(40) NOT NULL,
         viewed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         PRIMARY KEY (status_id, viewer_username)
+      );
+
+      CREATE TABLE IF NOT EXISTS reports (
+        id SERIAL PRIMARY KEY,
+        reporter_username VARCHAR(40) NOT NULL,
+        target_type VARCHAR(20) NOT NULL,
+        target_id VARCHAR(80) NOT NULL,
+        target_label VARCHAR(120) DEFAULT '',
+        category VARCHAR(40) NOT NULL,
+        details TEXT DEFAULT '',
+        packet_id VARCHAR(80),
+        evidence_verified BOOLEAN NOT NULL DEFAULT FALSE,
+        status VARCHAR(24) NOT NULL DEFAULT 'open',
+        auto_action VARCHAR(40) DEFAULT 'NONE',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE (reporter_username, target_type, target_id)
       );
 
       CREATE TABLE IF NOT EXISTS security_events (
@@ -445,6 +463,31 @@ async function setUserBan(username, isBanned) {
     [Boolean(isBanned), username]
   );
   return rows[0] || null;
+}
+
+async function deleteUser(username) {
+  const clean = String(username || '').trim().toLowerCase();
+  if (!usePostgres) {
+    const u = mem.users.get(clean);
+    if (!u || u.role === 'admin') return false;
+    mem.users.delete(clean);
+    mem.contacts.delete(clean);
+    for (const set of mem.contacts.values()) set.delete(clean);
+    mem.groupMembers = mem.groupMembers.filter((gm) => gm.username !== clean);
+    mem.statuses = mem.statuses.filter((s) => s.username !== clean);
+    return true;
+  }
+  await pool.query(
+    'DELETE FROM contacts WHERE owner_username = $1 OR contact_username = $1',
+    [clean]
+  );
+  await pool.query('DELETE FROM group_members WHERE username = $1', [clean]);
+  await pool.query('DELETE FROM statuses WHERE username = $1', [clean]);
+  const res = await pool.query(
+    `DELETE FROM users WHERE username = $1 AND role != 'admin'`,
+    [clean]
+  );
+  return res.rowCount > 0;
 }
 
 // --- SECTION 4: Saved Contacts ---
@@ -1208,7 +1251,8 @@ async function getActiveStatuses(viewerUsername) {
     return filterVisible(mem.statuses).map((s) => ({
       ...s,
       viewers: s.username === viewerUsername ? s.viewers || [] : [],
-      view_count: (s.viewers || []).length
+      view_count: (s.viewers || []).length,
+      viewed_by_me: (s.viewers || []).includes(viewerUsername)
     }));
   }
 
@@ -1228,6 +1272,7 @@ async function getActiveStatuses(viewerUsername) {
     hydrated.push({
       ...s,
       view_count: vRows.length,
+      viewed_by_me: vRows.some((v) => v.viewer_username === viewerUsername),
       viewers: s.username === viewerUsername ? vRows.map((v) => v.viewer_username) : []
     });
   }
@@ -1258,6 +1303,299 @@ async function deleteStatus(statusId, ownerUsername) {
     return;
   }
   await pool.query('DELETE FROM statuses WHERE id = $1 AND username = $2', [sid, ownerUsername]);
+}
+
+// --- SECTION 8B: Tiered Automated Abuse & Safety Reporting ---
+// Rules:
+// - Standard reports (spam, harassment, fake_account, inappropriate): 5+ unique reporters auto-suspend user / lock room.
+// - Critical reports (csam, severe_threat): requires verified message packetId (anti-lie check) and triggers immediate temporary quarantine.
+async function createReport({
+  reporterUsername,
+  targetType,
+  targetId,
+  targetLabel = '',
+  category = 'spam',
+  details = '',
+  packetId = null
+}) {
+  const reporter = String(reporterUsername || '').trim().toLowerCase();
+  const type = ['user', 'group', 'room'].includes(targetType) ? targetType : 'user';
+  const cleanTargetId = String(targetId || '').trim().toLowerCase();
+  const cleanCategory = String(category || 'spam').trim().toLowerCase();
+  const isCritical = ['csam', 'severe_threat'].includes(cleanCategory);
+
+  if (!reporter || !cleanTargetId) {
+    throw new Error('Reporter and target are required.');
+  }
+  if (type === 'user' && reporter === cleanTargetId) {
+    throw new Error('You cannot report your own account.');
+  }
+
+  // Anti-lie cryptographic verification for critical reports:
+  // Verify that the referenced encrypted packet actually exists in DB between reporter & target.
+  let evidenceVerified = false;
+  if (packetId) {
+    const msg = await getMessageByPacketId(String(packetId).trim());
+    if (msg) {
+      const involvesReporter = msg.sender === reporter || msg.receiver === reporter;
+      const involvesTarget =
+        type !== 'user' || msg.sender === cleanTargetId || msg.receiver === cleanTargetId;
+      if (involvesReporter && involvesTarget) {
+        evidenceVerified = true;
+      }
+    }
+  }
+
+  let reportRecord = null;
+  let uniqueCount = 1;
+
+  if (!usePostgres) {
+    const dup = mem.reports.find(
+      (r) =>
+        r.reporter_username === reporter &&
+        r.target_type === type &&
+        r.target_id === cleanTargetId
+    );
+    if (dup) {
+      throw new Error('You have already submitted a report for this target.');
+    }
+    reportRecord = {
+      id: mem.seq.rpt++,
+      reporter_username: reporter,
+      target_type: type,
+      target_id: cleanTargetId,
+      target_label: targetLabel || cleanTargetId,
+      category: cleanCategory,
+      details: String(details || '').slice(0, 400),
+      packet_id: packetId || null,
+      evidence_verified: evidenceVerified,
+      status: 'open',
+      auto_action: 'NONE',
+      created_at: new Date().toISOString()
+    };
+    mem.reports.unshift(reportRecord);
+    uniqueCount = mem.reports.filter(
+      (r) => r.target_type === type && r.target_id === cleanTargetId && r.status !== 'dismissed'
+    ).length;
+  } else {
+    try {
+      const { rows } = await pool.query(
+        `INSERT INTO reports
+          (reporter_username, target_type, target_id, target_label, category, details, packet_id, evidence_verified)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+         RETURNING *`,
+        [
+          reporter,
+          type,
+          cleanTargetId,
+          String(targetLabel || cleanTargetId).slice(0, 120),
+          cleanCategory,
+          String(details || '').slice(0, 400),
+          packetId || null,
+          evidenceVerified
+        ]
+      );
+      reportRecord = rows[0];
+    } catch (err) {
+      if (err.code === '23505') {
+        throw new Error('You have already submitted a report for this target.');
+      }
+      throw err;
+    }
+
+    const { rows: countRows } = await pool.query(
+      `SELECT COUNT(DISTINCT reporter_username)::int AS c
+       FROM reports
+       WHERE target_type = $1 AND target_id = $2 AND status != 'dismissed'`,
+      [type, cleanTargetId]
+    );
+    uniqueCount = countRows[0]?.c || 1;
+  }
+
+  let autoAction = 'NONE';
+
+  // Tier 1: Critical report with verified message packet -> Immediate temporary quarantine
+  if (isCritical && evidenceVerified && type === 'user') {
+    await setUserBan(cleanTargetId, true);
+    autoAction = 'QUARANTINED_CRITICAL';
+    await logEvent({
+      eventType: 'CRITICAL_REPORT_QUARANTINE',
+      actor: reporter,
+      details: `Auto-quarantined @${cleanTargetId} due to verified critical report (${cleanCategory}, packet ${packetId}).`
+    });
+  } else if (isCritical && !evidenceVerified) {
+    // Flagged for immediate admin review without auto-banning unverified claim
+    autoAction = 'FLAGGED_UNVERIFIED_CRITICAL';
+    await logEvent({
+      eventType: 'CRITICAL_REPORT_FLAGGED',
+      actor: reporter,
+      details: `Critical report on ${type}:${cleanTargetId} (${cleanCategory}) queued for admin review (no packet proof attached).`
+    });
+  } else if (uniqueCount >= STANDARD_REPORT_THRESHOLD) {
+    // Tier 2: 5+ unique community reports -> Automated suspension / lock
+    if (type === 'user') {
+      await setUserBan(cleanTargetId, true);
+      autoAction = 'AUTO_SUSPENDED_5_REPORTS';
+      await logEvent({
+        eventType: 'AUTO_SUSPEND_THRESHOLD',
+        actor: 'system',
+        details: `Auto-suspended @${cleanTargetId} after reaching ${uniqueCount} unique user reports.`
+      });
+    } else if (type === 'room') {
+      autoAction = 'AUTO_LOCKED_ROOM_5_REPORTS';
+      await logEvent({
+        eventType: 'AUTO_LOCK_ROOM',
+        actor: 'system',
+        details: `Auto-locked room #${cleanTargetId} after reaching ${uniqueCount} unique user reports.`
+      });
+    } else if (type === 'group') {
+      autoAction = 'FLAGGED_GROUP_5_REPORTS';
+      await logEvent({
+        eventType: 'FLAGGED_GROUP',
+        actor: 'system',
+        details: `Group #${cleanTargetId} reached ${uniqueCount} unique user reports.`
+      });
+    }
+  }
+
+  if (autoAction !== 'NONE') {
+    if (!usePostgres) {
+      reportRecord.auto_action = autoAction;
+      if (autoAction.startsWith('AUTO_')) reportRecord.status = 'auto_resolved';
+    } else {
+      await pool.query(
+        `UPDATE reports SET auto_action = $1, status = $2 WHERE id = $3`,
+        [
+          autoAction,
+          autoAction.startsWith('AUTO_') ? 'auto_resolved' : 'open',
+          reportRecord.id
+        ]
+      );
+      reportRecord.auto_action = autoAction;
+    }
+  }
+
+  return {
+    report: reportRecord,
+    uniqueCount,
+    autoAction
+  };
+}
+
+async function getReportsForAdmin() {
+  if (!usePostgres) {
+    return mem.reports.map((r) => ({
+      ...r,
+      unique_count: mem.reports.filter(
+        (x) =>
+          x.target_type === r.target_type &&
+          x.target_id === r.target_id &&
+          x.status !== 'dismissed'
+      ).length
+    }));
+  }
+  const { rows } = await pool.query(`
+    SELECT r.*,
+           (SELECT COUNT(DISTINCT r2.reporter_username)::int
+            FROM reports r2
+            WHERE r2.target_type = r.target_type
+              AND r2.target_id = r.target_id
+              AND r2.status != 'dismissed') AS unique_count
+    FROM reports r
+    ORDER BY
+      CASE WHEN r.status = 'open' THEN 0 ELSE 1 END,
+      CASE WHEN r.category IN ('csam', 'severe_threat') THEN 0 ELSE 1 END,
+      r.id DESC
+    LIMIT 100
+  `);
+  return rows;
+}
+
+async function resolveReport(reportId, { action, adminUsername }) {
+  const rid = Number(reportId);
+  let targetReport = null;
+
+  if (!usePostgres) {
+    targetReport = mem.reports.find((r) => r.id === rid) || null;
+  } else {
+    const { rows } = await pool.query('SELECT * FROM reports WHERE id = $1', [rid]);
+    targetReport = rows[0] || null;
+  }
+  if (!targetReport) return null;
+
+  if (action === 'dismiss_false') {
+    // False report: mark dismissed, restore accused user if quarantined, and strike false reporter
+    if (!usePostgres) {
+      mem.reports.forEach((r) => {
+        if (
+          r.target_type === targetReport.target_type &&
+          r.target_id === targetReport.target_id
+        ) {
+          r.status = 'dismissed';
+        }
+      });
+    } else {
+      await pool.query(
+        `UPDATE reports SET status = 'dismissed'
+         WHERE target_type = $1 AND target_id = $2`,
+        [targetReport.target_type, targetReport.target_id]
+      );
+    }
+
+    if (targetReport.target_type === 'user') {
+      await setUserBan(targetReport.target_id, false);
+    }
+
+    // Strike or suspend false critical reporter
+    if (['csam', 'severe_threat'].includes(targetReport.category)) {
+      await setUserBan(targetReport.reporter_username, true);
+      await logEvent({
+        eventType: 'FALSE_CRITICAL_REPORT_BAN',
+        actor: adminUsername,
+        details: `Suspended @${targetReport.reporter_username} for submitting a false critical report against @${targetReport.target_id}.`
+      });
+      return { report: targetReport, falseReporterSuspended: targetReport.reporter_username };
+    }
+
+    await logEvent({
+      eventType: 'REPORT_DISMISSED',
+      actor: adminUsername,
+      details: `Dismissed report #${rid} on ${targetReport.target_type}:${targetReport.target_id}.`
+    });
+    return { report: targetReport };
+  }
+
+  if (action === 'confirm_ban') {
+    if (!usePostgres) {
+      mem.reports.forEach((r) => {
+        if (
+          r.target_type === targetReport.target_type &&
+          r.target_id === targetReport.target_id
+        ) {
+          r.status = 'resolved';
+        }
+      });
+    } else {
+      await pool.query(
+        `UPDATE reports SET status = 'resolved'
+         WHERE target_type = $1 AND target_id = $2`,
+        [targetReport.target_type, targetReport.target_id]
+      );
+    }
+
+    if (targetReport.target_type === 'user') {
+      await setUserBan(targetReport.target_id, true);
+    }
+
+    await logEvent({
+      eventType: 'REPORT_CONFIRMED',
+      actor: adminUsername,
+      details: `Confirmed report #${rid} and enforced action on ${targetReport.target_type}:${targetReport.target_id}.`
+    });
+    return { report: targetReport, enforcedTarget: targetReport.target_id };
+  }
+
+  return { report: targetReport };
 }
 
 // --- SECTION 9: SOC Security Telemetry & Chart Analytics ---
@@ -1322,6 +1660,7 @@ async function getAdminTelemetry() {
 
 module.exports = {
   MAX_GROUP_MEMBERS,
+  STANDARD_REPORT_THRESHOLD,
   hashPassword,
   initDB,
   createUser,
@@ -1333,6 +1672,7 @@ module.exports = {
   touchLastSeen,
   getAllUsersForAdmin,
   setUserBan,
+  deleteUser,
   addContact,
   getContacts,
   removeContact,
@@ -1365,6 +1705,9 @@ module.exports = {
   getActiveStatuses,
   markStatusViewed,
   deleteStatus,
+  createReport,
+  getReportsForAdmin,
+  resolveReport,
   logEvent,
   getAdminTelemetry
 };

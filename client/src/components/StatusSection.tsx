@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState, useMemo } from 'react';
 import {
   Plus,
   Eye,
@@ -17,6 +17,9 @@ import {
   RefreshCw,
   Check,
   ChevronLeft,
+  ChevronRight,
+  Pause,
+  Play,
   Volume2
 } from 'lucide-react';
 import type { ContactUser, StatusItem } from '../types';
@@ -33,7 +36,17 @@ interface StatusSectionProps {
 type ExtendedStatusItem = Omit<StatusItem, 'media_type' | 'viewers'> & {
   media_type?: string;
   viewers?: string[];
+  viewed_by_me?: boolean;
 };
+
+interface GroupedUserStories {
+  username: string;
+  displayName: string;
+  stories: ExtendedStatusItem[];
+  hasUnseen: boolean;
+  isPinned: boolean;
+  latestTime: string;
+}
 
 type ComposerStep = 'closed' | 'picker' | 'camera' | 'voice' | 'text' | 'preview';
 
@@ -46,7 +59,16 @@ const BG_THEMES: Record<string, string> = {
   charcoal: 'from-[#27272A] to-[#09090B]'
 };
 
-const MAX_MEDIA_BYTES = 6.5 * 1024 * 1024; // Fits safely inside Express 10MB JSON limit
+const PHOTO_MIN_VIEW_SECONDS = 30;
+const MAX_VIDEO_SECONDS = 300; // 5 minutes max video status
+const MAX_MEDIA_BYTES = 45 * 1024 * 1024; // Up to 45 MB for videos up to 5 mins
+
+function formatClock(totalSec: number): string {
+  const safe = Math.max(0, Math.floor(totalSec));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
 
 function useSyncedDarkTheme() {
   const readDark = () => {
@@ -79,6 +101,24 @@ function detectMediaKind(story: ExtendedStatusItem): 'image' | 'video' | 'audio'
   return 'text';
 }
 
+function getVideoFileDuration(file: File): Promise<number> {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(file);
+    const vid = document.createElement('video');
+    vid.preload = 'metadata';
+    vid.onloadedmetadata = () => {
+      const dur = Number.isFinite(vid.duration) ? vid.duration : 0;
+      URL.revokeObjectURL(url);
+      resolve(dur);
+    };
+    vid.onerror = () => {
+      URL.revokeObjectURL(url);
+      resolve(0);
+    };
+    vid.src = url;
+  });
+}
+
 export default function StatusSection({
   statuses,
   currentUsername,
@@ -93,6 +133,21 @@ export default function StatusSection({
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const recordTimerRef = useRef<number | null>(null);
+  const storyVideoRef = useRef<HTMLVideoElement | null>(null);
+
+  const seenStorageKey = `xongjog_seen_statuses_${currentUsername}`;
+  const [localSeenIds, setLocalSeenIds] = useState<number[]>(() => {
+    try {
+      const raw = localStorage.getItem(seenStorageKey);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.map(Number) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  // Optimistic local stories so posting immediately shows up even if DB/network is slow
+  const [optimisticStories, setOptimisticStories] = useState<ExtendedStatusItem[]>([]);
 
   const [step, setStep] = useState<ComposerStep>('closed');
   const [content, setContent] = useState('');
@@ -111,9 +166,107 @@ export default function StatusSection({
   const [isRecording, setIsRecording] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
 
-  // Story Viewer state
-  const [activeStory, setActiveStory] = useState<ExtendedStatusItem | null>(null);
+  // Story Reel Viewer state (supports multiple stories per user + Pause/Resume + Skip)
+  const [reelQueue, setReelQueue] = useState<ExtendedStatusItem[]>([]);
+  const [reelIndex, setReelIndex] = useState<number>(0);
+  const [isPaused, setIsPaused] = useState<boolean>(false);
   const [showViewers, setShowViewers] = useState(false);
+  const [storyElapsedSec, setStoryElapsedSec] = useState(0);
+  const [storyTotalSec, setStoryTotalSec] = useState(PHOTO_MIN_VIEW_SECONDS);
+
+  const activeStory = reelQueue[reelIndex] || null;
+
+  const markStorySeenLocally = (storyId: number) => {
+    setLocalSeenIds((prev) => {
+      if (prev.includes(storyId)) return prev;
+      const next = [...prev, storyId];
+      try {
+        localStorage.setItem(seenStorageKey, JSON.stringify(next));
+      } catch {
+        // Ignore
+      }
+      return next;
+    });
+  };
+
+  const isStorySeenByMe = (story: ExtendedStatusItem): boolean => {
+    if (story.username === currentUsername) return true;
+    return Boolean(story.viewed_by_me) || localSeenIds.includes(Number(story.id));
+  };
+
+  // Merge server statuses + optimistic stories without duplicates
+  const combinedStatuses = useMemo(() => {
+    const serverList = (statuses || []) as ExtendedStatusItem[];
+    const seenIds = new Set(serverList.map((s) => Number(s.id)));
+    const extras = optimisticStories.filter((s) => !seenIds.has(Number(s.id)));
+    return [...extras, ...serverList];
+  }, [statuses, optimisticStories]);
+
+  // Clear optimistic items once server returns them
+  useEffect(() => {
+    const serverIds = new Set((statuses || []).map((s) => Number(s.id)));
+    setOptimisticStories((prev) => prev.filter((s) => !serverIds.has(Number(s.id))));
+  }, [statuses]);
+
+  // Group all stories by user (like Instagram/WhatsApp single avatar per person)
+  const groupedUsers = useMemo<GroupedUserStories[]>(() => {
+    const map = new Map<string, GroupedUserStories>();
+
+    for (const st of combinedStatuses) {
+      const uname = String(st.username || '').toLowerCase();
+      if (!map.has(uname)) {
+        map.set(uname, {
+          username: uname,
+          displayName: st.display_name || st.username,
+          stories: [],
+          hasUnseen: false,
+          isPinned: false,
+          latestTime: st.created_at
+        });
+      }
+      const group = map.get(uname)!;
+      group.stories.push(st);
+      if (st.is_pinned) group.isPinned = true;
+      if (!isStorySeenByMe(st)) group.hasUnseen = true;
+      if (new Date(st.created_at).getTime() > new Date(group.latestTime).getTime()) {
+        group.latestTime = st.created_at;
+      }
+    }
+
+    const list = Array.from(map.values());
+    list.forEach((g) => {
+      // Order stories chronologically from oldest to newest so tapping skips through them naturally
+      g.stories.sort(
+        (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
+      );
+    });
+
+    // Keep current user's own stories pinned at the very top
+    list.sort((a, b) => {
+      if (a.username === currentUsername && b.username !== currentUsername) return -1;
+      if (b.username === currentUsername && a.username !== currentUsername) return 1;
+      if (a.isPinned && !b.isPinned) return -1;
+      if (b.isPinned && !a.isPinned) return 1;
+      return new Date(b.latestTime).getTime() - new Date(a.latestTime).getTime();
+    });
+
+    return list;
+  }, [combinedStatuses, currentUsername, localSeenIds]);
+
+  const myGroup = useMemo(
+    () => groupedUsers.find((g) => g.username === currentUsername) || null,
+    [groupedUsers, currentUsername]
+  );
+
+  const unseenPeerGroups = useMemo(
+    () => groupedUsers.filter((g) => g.username !== currentUsername && g.hasUnseen),
+    [groupedUsers, currentUsername]
+  );
+
+  const viewedPeerGroups = useMemo(
+    () => groupedUsers.filter((g) => g.username !== currentUsername && !g.hasUnseen),
+    [groupedUsers, currentUsername]
+  );
 
   const stopAllMediaStreams = () => {
     if (recordTimerRef.current) {
@@ -140,6 +293,93 @@ export default function StatusSection({
     return () => stopAllMediaStreams();
   }, []);
 
+  // Advance or close viewer
+  const goNextStory = () => {
+    if (reelIndex + 1 < reelQueue.length) {
+      const nextIdx = reelIndex + 1;
+      setReelIndex(nextIdx);
+      setStoryElapsedSec(0);
+      setIsPaused(false);
+      const nextSt = reelQueue[nextIdx];
+      if (nextSt && nextSt.username !== currentUsername) {
+        markStorySeenLocally(Number(nextSt.id));
+        fetch(`/api/social/statuses/${nextSt.id}/view`, {
+          method: 'POST',
+          headers: authHeaders()
+        })
+          .then(() => onRefresh())
+          .catch(() => {});
+      }
+    } else {
+      setReelQueue([]);
+      setReelIndex(0);
+      setIsPaused(false);
+    }
+  };
+
+  const goPrevStory = () => {
+    if (reelIndex > 0) {
+      const prevIdx = reelIndex - 1;
+      setReelIndex(prevIdx);
+      setStoryElapsedSec(0);
+      setIsPaused(false);
+    }
+  };
+
+  // Sync video element pause/play state with isPaused
+  useEffect(() => {
+    const vid = storyVideoRef.current;
+    if (!vid) return;
+    if (isPaused) {
+      vid.pause();
+    } else {
+      vid.play().catch(() => {});
+    }
+  }, [isPaused, activeStory]);
+
+  // Progress timer: min 30s for photo/text/voice; full length up to 5m for video (pauses when isPaused is true)
+  useEffect(() => {
+    if (!activeStory) {
+      setStoryElapsedSec(0);
+      return;
+    }
+
+    const kind = detectMediaKind(activeStory);
+    if (kind !== 'video') {
+      setStoryTotalSec(PHOTO_MIN_VIEW_SECONDS);
+    }
+
+    const intervalId = window.setInterval(() => {
+      if (isPaused) return;
+
+      if (kind === 'video' && storyVideoRef.current) {
+        const vid = storyVideoRef.current;
+        const dur =
+          Number.isFinite(vid.duration) && vid.duration > 0
+            ? Math.min(vid.duration, MAX_VIDEO_SECONDS)
+            : MAX_VIDEO_SECONDS;
+        setStoryTotalSec(dur);
+        const cur = Number.isFinite(vid.currentTime) ? vid.currentTime : 0;
+        setStoryElapsedSec(Math.min(cur, dur));
+        if (dur > 0 && cur >= dur - 0.15) {
+          goNextStory();
+        }
+        return;
+      }
+
+      setStoryElapsedSec((prev) => {
+        const next = prev + 0.2;
+        if (next >= PHOTO_MIN_VIEW_SECONDS) {
+          window.setTimeout(() => goNextStory(), 0);
+          return PHOTO_MIN_VIEW_SECONDS;
+        }
+        return next;
+      });
+    }, 200);
+
+    return () => window.clearInterval(intervalId);
+  }, [activeStory, isPaused, reelIndex, reelQueue.length]);
+
   // Notify story owner if viewer triggers a screenshot shortcut on a protected story
   useEffect(() => {
     if (!activeStory || !activeStory.block_screenshots) return;
@@ -163,7 +403,7 @@ export default function StatusSection({
     setComposerError('');
   };
 
-  // Start Live Camera for Photo or Video Capture
+  // Start Live Camera for Photo or Up-to-5-Min Video Capture
   const startCamera = async (mode: 'user' | 'environment' = facingMode) => {
     stopAllMediaStreams();
     setComposerError('');
@@ -234,7 +474,7 @@ export default function StatusSection({
         ? 'video/webm'
         : '';
       const recorder = mimeType
-        ? new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 900_000 })
+        ? new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 750_000 })
         : new MediaRecorder(stream);
 
       mediaRecorderRef.current = recorder;
@@ -244,7 +484,7 @@ export default function StatusSection({
       recorder.onstop = () => {
         const blob = new Blob(chunksRef.current, { type: recorder.mimeType || 'video/webm' });
         if (blob.size > MAX_MEDIA_BYTES) {
-          setComposerError('Recorded video is too large (max ~6.5 MB). Try a shorter clip.');
+          setComposerError('Recorded video exceeds 45 MB limit. Try a shorter video.');
           return;
         }
         const reader = new FileReader();
@@ -264,9 +504,9 @@ export default function StatusSection({
       setRecordSeconds(0);
       recordTimerRef.current = window.setInterval(() => {
         setRecordSeconds((prev) => {
-          if (prev >= 19) {
+          if (prev >= MAX_VIDEO_SECONDS - 1) {
             recorder.stop();
-            return 20;
+            return MAX_VIDEO_SECONDS;
           }
           return prev + 1;
         });
@@ -287,7 +527,6 @@ export default function StatusSection({
     setIsRecording(false);
   };
 
-  // Voice Status Recorder
   const startVoiceRecording = async () => {
     stopAllMediaStreams();
     setComposerError('');
@@ -320,9 +559,9 @@ export default function StatusSection({
       setRecordSeconds(0);
       recordTimerRef.current = window.setInterval(() => {
         setRecordSeconds((prev) => {
-          if (prev >= 29) {
+          if (prev >= 59) {
             recorder.stop();
-            return 30;
+            return 60;
           }
           return prev + 1;
         });
@@ -332,8 +571,7 @@ export default function StatusSection({
     }
   };
 
-  // Gallery Picker (Photo or Video)
-  const handleGalleryPick = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleGalleryPick = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
@@ -346,8 +584,16 @@ export default function StatusSection({
       return;
     }
     if (file.size > MAX_MEDIA_BYTES) {
-      setComposerError('Selected file is too large (max 6.5 MB for stories).');
+      setComposerError('Selected file exceeds 45 MB limit for status updates.');
       return;
+    }
+
+    if (isVid) {
+      const duration = await getVideoFileDuration(file);
+      if (duration > MAX_VIDEO_SECONDS) {
+        setComposerError('Video status can be up to 5 minutes (05:00) maximum.');
+        return;
+      }
     }
 
     const reader = new FileReader();
@@ -366,39 +612,67 @@ export default function StatusSection({
     if (!content.trim() && !mediaData) return;
     setBusy(true);
     setComposerError('');
+
+    const finalType = mediaData ? mediaType : 'text';
+    const finalContent = content.trim();
+    const finalMedia = mediaData;
+
     try {
       const res = await fetch('/api/social/statuses', {
         method: 'POST',
         headers: authHeaders(),
         body: JSON.stringify({
-          content: content.trim(),
+          content: finalContent,
           bgTheme,
-          mediaType: mediaData ? mediaType : 'text',
-          mediaData,
+          mediaType: finalType,
+          mediaData: finalMedia,
           durationHours,
           isPinned,
           privacy,
           blockScreenshots
         })
       });
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.error || 'Failed to publish story.');
+        throw new Error(data.error || 'Failed to publish story.');
+      }
+
+      if (data?.status) {
+        setOptimisticStories((prev) => [data.status as ExtendedStatusItem, ...prev]);
       }
       resetComposer();
       await onRefresh();
     } catch (err: unknown) {
-      setComposerError(err instanceof Error ? err.message : 'Failed to post story.');
+      setComposerError(
+        err instanceof Error ? err.message : 'Network error publishing story. Please try again.'
+      );
     } finally {
       setBusy(false);
     }
   };
 
-  const handleOpenStory = async (story: ExtendedStatusItem) => {
+  const handleOpenUserReel = (group: GroupedUserStories) => {
+    if (group.stories.length === 0) return;
     setShowViewers(false);
-    setActiveStory(story);
-    if (story.username !== currentUsername) {
-      fetch(`/api/social/statuses/${story.id}/view`, {
+    setIsPaused(false);
+    setReelQueue(group.stories);
+    setStoryElapsedSec(0);
+
+    // Start at first unseen story for peers; start at 0 for own stories
+    let startIdx = 0;
+    if (group.username !== currentUsername) {
+      const firstUnseen = group.stories.findIndex((s) => !isStorySeenByMe(s));
+      if (firstUnseen >= 0) startIdx = firstUnseen;
+    }
+
+    setReelIndex(startIdx);
+    const firstSt = group.stories[startIdx];
+    const kind = detectMediaKind(firstSt);
+    setStoryTotalSec(kind === 'video' ? MAX_VIDEO_SECONDS : PHOTO_MIN_VIEW_SECONDS);
+
+    if (firstSt.username !== currentUsername) {
+      markStorySeenLocally(Number(firstSt.id));
+      fetch(`/api/social/statuses/${firstSt.id}/view`, {
         method: 'POST',
         headers: authHeaders()
       })
@@ -408,17 +682,14 @@ export default function StatusSection({
   };
 
   const handleDeleteStory = async (storyId: number) => {
+    setOptimisticStories((prev) => prev.filter((s) => Number(s.id) !== Number(storyId)));
+    setReelQueue((prev) => prev.filter((s) => Number(s.id) !== Number(storyId)));
     await fetch(`/api/social/statuses/${storyId}`, {
       method: 'DELETE',
       headers: authHeaders()
-    });
-    if (activeStory?.id === storyId) setActiveStory(null);
+    }).catch(() => {});
     await onRefresh();
   };
-
-  const allStatuses = statuses as ExtendedStatusItem[];
-  const myStatuses = allStatuses.filter((s) => s.username === currentUsername);
-  const peerStatuses = allStatuses.filter((s) => s.username !== currentUsername);
 
   const cardSurface = isDark
     ? 'bg-[#151919] border-[#242B2B] text-zinc-100'
@@ -453,65 +724,78 @@ export default function StatusSection({
         <Plus className="w-4 h-4" /> Add Status
       </button>
 
-      {/* My Status Section */}
-      {myStatuses.length > 0 && (
+      {/* YOUR OWN STATUS (Pinned on Top, Multiple Stories Combined) */}
+      {myGroup && myGroup.stories.length > 0 && (
         <div className="space-y-1.5">
           <div className={`px-2 text-[10px] uppercase tracking-wider font-semibold ${textMuted}`}>
-            My Status ({myStatuses.length})
+            My Status
           </div>
-          {myStatuses.map((st) => {
-            const kind = detectMediaKind(st);
+          {(() => {
+            const latest = myGroup.stories[myGroup.stories.length - 1];
+            const kind = detectMediaKind(latest);
+            const totalViews = myGroup.stories.reduce(
+              (sum, s) => sum + Number(s.view_count || 0),
+              0
+            );
             return (
               <div
-                key={st.id}
-                onClick={() => handleOpenStory(st)}
-                className={`p-2.5 rounded-2xl border flex items-center justify-between gap-2.5 cursor-pointer transition hover:border-[#0B996E]/50 ${subSurface}`}
+                onClick={() => handleOpenUserReel(myGroup)}
+                className={`p-2.5 rounded-2xl border flex items-center justify-between gap-2.5 cursor-pointer transition hover:border-[#0B996E]/60 ${subSurface}`}
               >
                 <div className="flex items-center gap-2.5 min-w-0">
-                  <div
-                    className={`w-11 h-11 rounded-full overflow-hidden bg-gradient-to-br ${
-                      BG_THEMES[st.bg_theme || 'emerald'] || BG_THEMES.emerald
-                    } text-white font-bold text-sm flex items-center justify-center shrink-0 ring-2 ring-[#0B996E]`}
-                  >
-                    {kind === 'image' && st.media_data ? (
-                      <img src={st.media_data} alt="" className="w-full h-full object-cover" />
-                    ) : kind === 'video' ? (
-                      <Video className="w-4 h-4" />
-                    ) : kind === 'audio' ? (
-                      <Mic className="w-4 h-4" />
-                    ) : (
-                      (st.display_name || st.username).charAt(0).toUpperCase()
+                  <div className="relative shrink-0">
+                    <div
+                      className={`w-12 h-12 rounded-full overflow-hidden bg-gradient-to-br ${
+                        BG_THEMES[latest.bg_theme || 'emerald'] || BG_THEMES.emerald
+                      } text-white font-bold text-sm flex items-center justify-center ring-2 ring-[#0B996E]`}
+                    >
+                      {kind === 'image' && latest.media_data ? (
+                        <img
+                          src={latest.media_data}
+                          alt=""
+                          className="w-full h-full object-cover"
+                        />
+                      ) : kind === 'video' ? (
+                        <Video className="w-4 h-4" />
+                      ) : kind === 'audio' ? (
+                        <Mic className="w-4 h-4" />
+                      ) : (
+                        myGroup.displayName.charAt(0).toUpperCase()
+                      )}
+                    </div>
+                    {myGroup.stories.length > 1 && (
+                      <span className="absolute -bottom-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-[#0B996E] text-white text-[10px] font-bold flex items-center justify-center border-2 border-[#0E1111]">
+                        {myGroup.stories.length}
+                      </span>
                     )}
                   </div>
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5">
                       <span className="font-semibold text-xs truncate">
-                        {st.display_name || st.username} (You)
+                        {myGroup.displayName} (You)
                       </span>
-                      {st.is_pinned && <Pin className="w-3 h-3 text-[#0B996E] shrink-0" />}
+                      {myGroup.isPinned && <Pin className="w-3 h-3 text-[#0B996E] shrink-0" />}
                     </div>
                     <div className={`text-[11px] truncate ${textMuted}`}>
-                      {st.content ||
-                        (kind === 'video'
-                          ? 'Video status'
-                          : kind === 'audio'
-                          ? 'Voice status'
-                          : 'Photo status')}
+                      {latest.content ||
+                        `${myGroup.stories.length} ${
+                          myGroup.stories.length === 1 ? 'story' : 'stories'
+                        }`}
                     </div>
                   </div>
                 </div>
 
                 <div className="flex items-center gap-1.5 shrink-0">
                   <span className={`text-[10px] font-mono flex items-center gap-1 ${textMuted}`}>
-                    <Eye className="w-3 h-3" /> {st.view_count || 0}
+                    <Eye className="w-3 h-3" /> {totalViews}
                   </span>
                   <button
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      handleDeleteStory(st.id);
+                      handleDeleteStory(latest.id);
                     }}
-                    title="Delete status"
+                    title="Delete latest story"
                     className="p-1.5 rounded-full hover:bg-red-500/15 text-red-500 cursor-pointer"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
@@ -519,63 +803,73 @@ export default function StatusSection({
                 </div>
               </div>
             );
-          })}
+          })()}
         </div>
       )}
 
-      {/* Recent Updates from Contacts / Peers */}
+      {/* RECENT UPDATES (Unseen Only) */}
       <div className="space-y-1.5">
         <div className={`px-2 text-[10px] uppercase tracking-wider font-semibold ${textMuted}`}>
-          Recent Updates ({peerStatuses.length})
+          Recent Updates ({unseenPeerGroups.length})
         </div>
-        {peerStatuses.length === 0 ? (
-          <p className={`p-5 text-center text-xs ${textMuted}`}>
-            No updates from others yet. New stories will appear here in real time.
+        {unseenPeerGroups.length === 0 ? (
+          <p className={`p-4 text-center text-xs ${textMuted}`}>
+            No new unseen updates.
           </p>
         ) : (
-          peerStatuses.map((st) => {
-            const kind = detectMediaKind(st);
+          unseenPeerGroups.map((grp) => {
+            const latest = grp.stories[grp.stories.length - 1];
+            const kind = detectMediaKind(latest);
             return (
               <div
-                key={st.id}
-                onClick={() => handleOpenStory(st)}
-                className={`p-2.5 rounded-2xl border flex items-center justify-between gap-2.5 cursor-pointer transition hover:border-[#0B996E]/50 ${subSurface}`}
+                key={grp.username}
+                onClick={() => handleOpenUserReel(grp)}
+                className={`p-2.5 rounded-2xl border border-[#0B996E]/60 hover:border-[#0B996E] flex items-center justify-between gap-2.5 cursor-pointer transition ${subSurface}`}
               >
                 <div className="flex items-center gap-2.5 min-w-0">
-                  <div
-                    className={`w-11 h-11 rounded-full overflow-hidden bg-gradient-to-br ${
-                      BG_THEMES[st.bg_theme || 'emerald'] || BG_THEMES.emerald
-                    } text-white font-bold text-sm flex items-center justify-center shrink-0 ring-2 ring-[#0B996E]`}
-                  >
-                    {kind === 'image' && st.media_data ? (
-                      <img src={st.media_data} alt="" className="w-full h-full object-cover" />
-                    ) : kind === 'video' ? (
-                      <Video className="w-4 h-4" />
-                    ) : kind === 'audio' ? (
-                      <Mic className="w-4 h-4" />
-                    ) : (
-                      (st.display_name || st.username).charAt(0).toUpperCase()
+                  <div className="relative shrink-0">
+                    <div
+                      className={`w-12 h-12 rounded-full overflow-hidden bg-gradient-to-br ${
+                        BG_THEMES[latest.bg_theme || 'emerald'] || BG_THEMES.emerald
+                      } text-white font-bold text-sm flex items-center justify-center ring-2 ring-[#0B996E]`}
+                    >
+                      {kind === 'image' && latest.media_data ? (
+                        <img
+                          src={latest.media_data}
+                          alt=""
+                          className="w-full h-full object-cover"
+                        />
+                      ) : kind === 'video' ? (
+                        <Video className="w-4 h-4" />
+                      ) : kind === 'audio' ? (
+                        <Mic className="w-4 h-4" />
+                      ) : (
+                        grp.displayName.charAt(0).toUpperCase()
+                      )}
+                    </div>
+                    {grp.stories.length > 1 && (
+                      <span className="absolute -bottom-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-[#0B996E] text-white text-[10px] font-bold flex items-center justify-center border-2 border-[#0E1111]">
+                        {grp.stories.length}
+                      </span>
                     )}
                   </div>
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5">
-                      <span className="font-semibold text-xs truncate">
-                        {st.display_name || st.username}
+                      <span className="font-semibold text-xs truncate">{grp.displayName}</span>
+                      <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-[#0B996E]/15 text-[#0B996E] font-bold">
+                        New
                       </span>
-                      {st.is_pinned && <Pin className="w-3 h-3 text-[#0B996E] shrink-0" />}
                     </div>
                     <div className={`text-[11px] truncate ${textMuted}`}>
-                      {st.content ||
-                        (kind === 'video'
-                          ? 'Video status'
-                          : kind === 'audio'
-                          ? 'Voice status'
-                          : 'Photo status')}
+                      {latest.content ||
+                        `${grp.stories.length} ${
+                          grp.stories.length === 1 ? 'update' : 'updates'
+                        }`}
                     </div>
                   </div>
                 </div>
                 <span className={`text-[10px] font-mono shrink-0 ${textMuted}`}>
-                  {new Date(st.created_at).toLocaleTimeString([], {
+                  {new Date(grp.latestTime).toLocaleTimeString([], {
                     hour: '2-digit',
                     minute: '2-digit'
                   })}
@@ -585,6 +879,67 @@ export default function StatusSection({
           })
         )}
       </div>
+
+      {/* VIEWED UPDATES (Already Seen by You) */}
+      {viewedPeerGroups.length > 0 && (
+        <div className="space-y-1.5 pt-1">
+          <div className={`px-2 text-[10px] uppercase tracking-wider font-semibold ${textMuted}`}>
+            Viewed Updates ({viewedPeerGroups.length})
+          </div>
+          {viewedPeerGroups.map((grp) => {
+            const latest = grp.stories[grp.stories.length - 1];
+            const kind = detectMediaKind(latest);
+            return (
+              <div
+                key={grp.username}
+                onClick={() => handleOpenUserReel(grp)}
+                className={`p-2.5 rounded-2xl border flex items-center justify-between gap-2.5 cursor-pointer opacity-75 hover:opacity-100 transition ${subSurface}`}
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="relative shrink-0">
+                    <div
+                      className={`w-12 h-12 rounded-full overflow-hidden bg-gradient-to-br ${
+                        BG_THEMES[latest.bg_theme || 'emerald'] || BG_THEMES.emerald
+                      } text-white font-bold text-sm flex items-center justify-center ring-2 ring-zinc-500/40`}
+                    >
+                      {kind === 'image' && latest.media_data ? (
+                        <img
+                          src={latest.media_data}
+                          alt=""
+                          className="w-full h-full object-cover"
+                        />
+                      ) : kind === 'video' ? (
+                        <Video className="w-4 h-4" />
+                      ) : kind === 'audio' ? (
+                        <Mic className="w-4 h-4" />
+                      ) : (
+                        grp.displayName.charAt(0).toUpperCase()
+                      )}
+                    </div>
+                    {grp.stories.length > 1 && (
+                      <span className="absolute -bottom-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-zinc-600 text-white text-[10px] font-bold flex items-center justify-center border-2 border-[#0E1111]">
+                        {grp.stories.length}
+                      </span>
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="font-semibold text-xs truncate">{grp.displayName}</div>
+                    <div className={`text-[11px] truncate ${textMuted}`}>
+                      Viewed • {latest.content || `${grp.stories.length} stories`}
+                    </div>
+                  </div>
+                </div>
+                <span className={`text-[10px] font-mono shrink-0 ${textMuted}`}>
+                  {new Date(grp.latestTime).toLocaleTimeString([], {
+                    hour: '2-digit',
+                    minute: '2-digit'
+                  })}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       {/* WHATSAPP+ ADD STATUS PICKER SHEET */}
       {step === 'picker' && (
@@ -614,7 +969,6 @@ export default function StatusSection({
               </div>
             )}
 
-            {/* 4 Quick Mode Circles (WhatsApp+ Style) */}
             <div className="grid grid-cols-4 gap-3 text-center">
               <button
                 type="button"
@@ -667,29 +1021,6 @@ export default function StatusSection({
                 <span className="text-[11px] font-semibold">Voice</span>
               </button>
             </div>
-
-            {/* Big Visual Action Tiles */}
-            <div className="grid grid-cols-2 gap-3 pt-1">
-              <button
-                type="button"
-                onClick={() => startCamera(facingMode)}
-                className={`p-5 rounded-2xl border flex flex-col items-center justify-center gap-2 cursor-pointer transition hover:border-[#0B996E] ${subSurface}`}
-              >
-                <Camera className="w-7 h-7 text-[#0B996E]" />
-                <span className="text-xs font-bold">Take Photo / Video</span>
-                <span className={`text-[10px] ${textMuted}`}>Live camera capture</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => galleryInputRef.current?.click()}
-                className={`p-5 rounded-2xl border flex flex-col items-center justify-center gap-2 cursor-pointer transition hover:border-[#0B996E] ${subSurface}`}
-              >
-                <ImageIcon className="w-7 h-7 text-indigo-500" />
-                <span className="text-xs font-bold">Choose from Device</span>
-                <span className={`text-[10px] ${textMuted}`}>Photos &amp; short videos</span>
-              </button>
-            </div>
           </div>
         </div>
       )}
@@ -708,13 +1039,18 @@ export default function StatusSection({
             >
               <ChevronLeft className="w-5 h-5" />
             </button>
-            <div className="text-xs font-semibold">
+            <div className="text-xs font-semibold text-center">
               {isRecording ? (
                 <span className="px-3 py-1 rounded-full bg-red-600 font-mono">
-                  REC 00:{String(recordSeconds).padStart(2, '0')} / 00:20
+                  REC {formatClock(recordSeconds)} / 05:00
                 </span>
               ) : (
-                'Snap Photo or Record Video'
+                <div>
+                  <div>Snap Photo or Record Video</div>
+                  <div className="text-[10px] opacity-75">
+                    Default clip 00:30 • Up to 05:00 max
+                  </div>
+                </div>
               )}
             </div>
             <button
@@ -777,7 +1113,7 @@ export default function StatusSection({
                 <button
                   type="button"
                   onClick={startVideoRecording}
-                  title="Record Video"
+                  title="Record Video (up to 5 minutes)"
                   className="w-12 h-12 rounded-full bg-red-600 hover:bg-red-500 flex items-center justify-center cursor-pointer transition"
                 >
                   <Video className="w-5 h-5 text-white" />
@@ -842,10 +1178,12 @@ export default function StatusSection({
               <Mic className="w-12 h-12" />
             </div>
             <div className="text-2xl font-mono font-bold">
-              00:{String(recordSeconds).padStart(2, '0')} / 00:30
+              {formatClock(recordSeconds)} / 01:00
             </div>
             <p className="text-xs opacity-85">
-              {isRecording ? 'Recording... tap Stop when done.' : 'Tap the button below to record a voice status.'}
+              {isRecording
+                ? 'Recording... tap Stop when done.'
+                : 'Tap the button below to record a voice status.'}
             </p>
             <button
               type="button"
@@ -907,6 +1245,9 @@ export default function StatusSection({
           </div>
 
           <div className="p-4 bg-black/30 space-y-3">
+            {composerError && (
+              <div className="text-xs text-amber-200 text-center">{composerError}</div>
+            )}
             <div className="flex flex-wrap items-center justify-center gap-2 text-xs">
               <select
                 value={durationHours}
@@ -962,7 +1303,7 @@ export default function StatusSection({
         </div>
       )}
 
-      {/* FULL-SCREEN MEDIA PREVIEW + CAPTION BAR (STEP 2 OF WHATSAPP+ FLOW) */}
+      {/* FULL-SCREEN MEDIA PREVIEW + CAPTION BAR */}
       {step === 'preview' && mediaData && (
         <form
           onSubmit={handlePostStatus}
@@ -1021,10 +1362,9 @@ export default function StatusSection({
 
           <div className="p-4 bg-black/85 border-t border-white/10 space-y-3">
             {composerError && (
-              <div className="text-xs text-red-400 text-center">{composerError}</div>
+              <div className="text-xs text-amber-300 text-center">{composerError}</div>
             )}
 
-            {/* Quick Options Row */}
             <div className="flex flex-wrap items-center justify-center gap-2 text-[11px]">
               <select
                 value={durationHours}
@@ -1064,7 +1404,6 @@ export default function StatusSection({
               </button>
             </div>
 
-            {/* WhatsApp-Style Caption Input + Send FAB */}
             <div className="flex items-center gap-2 max-w-xl mx-auto">
               <input
                 type="text"
@@ -1086,10 +1425,13 @@ export default function StatusSection({
         </form>
       )}
 
-      {/* FULLSCREEN STORY VIEWER MODAL */}
+      {/* FULLSCREEN STORY REEL VIEWER (Segmented Bars + Pause/Resume + Skip + Min 30s Photo / Up to 5m Video) */}
       {activeStory && (
         <div
-          onClick={() => setActiveStory(null)}
+          onClick={() => {
+            setReelQueue([]);
+            setReelIndex(0);
+          }}
           className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4"
         >
           <div
@@ -1098,13 +1440,36 @@ export default function StatusSection({
               BG_THEMES[activeStory.bg_theme || 'emerald'] || BG_THEMES.emerald
             } text-white flex flex-col max-h-[90dvh]`}
           >
-            {/* Header */}
-            <div className="p-4 flex items-center justify-between bg-black/25">
-              <div>
-                <div className="font-bold text-sm">
-                  {activeStory.display_name || activeStory.username}
+            {/* Segmented Story Progress Bars */}
+            <div className="px-3 pt-2.5 pb-1 bg-black/25 flex items-center gap-1">
+              {reelQueue.map((st, idx) => {
+                const pct =
+                  idx < reelIndex
+                    ? 100
+                    : idx === reelIndex && storyTotalSec > 0
+                    ? Math.min(100, Math.max(0, (storyElapsedSec / storyTotalSec) * 100))
+                    : 0;
+                return (
+                  <div key={st.id} className="h-1 flex-1 rounded-full bg-white/25 overflow-hidden">
+                    <div
+                      className="h-full bg-white transition-all duration-200"
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Header with Pause & Skip Controls */}
+            <div className="px-4 py-3 flex items-center justify-between gap-2 bg-black/25">
+              <div className="min-w-0">
+                <div className="font-bold text-sm truncate">
+                  {activeStory.display_name || activeStory.username}{' '}
+                  <span className="text-[11px] font-mono opacity-75">
+                    ({reelIndex + 1}/{reelQueue.length})
+                  </span>
                 </div>
-                <div className="text-[11px] opacity-80 flex items-center gap-2">
+                <div className="text-[11px] opacity-85 flex items-center gap-2">
                   <span>@{activeStory.username}</span>
                   <span className="inline-flex items-center gap-1">
                     <Clock className="w-3 h-3" />
@@ -1113,15 +1478,50 @@ export default function StatusSection({
                       minute: '2-digit'
                     })}
                   </span>
+                  <span className="font-mono">
+                    {formatClock(storyElapsedSec)} / {formatClock(storyTotalSec)}
+                  </span>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => setActiveStory(null)}
-                className="p-1.5 rounded-full bg-black/30 hover:bg-black/50 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={goPrevStory}
+                  disabled={reelIndex === 0}
+                  title="Previous story"
+                  className="p-1.5 rounded-full bg-black/30 hover:bg-black/50 disabled:opacity-35 cursor-pointer"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsPaused((p) => !p)}
+                  title={isPaused ? 'Resume story' : 'Pause story'}
+                  className="p-1.5 rounded-full bg-black/30 hover:bg-black/50 cursor-pointer"
+                >
+                  {isPaused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={goNextStory}
+                  title="Skip to next story"
+                  className="p-1.5 rounded-full bg-black/30 hover:bg-black/50 cursor-pointer"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setReelQueue([]);
+                    setReelIndex(0);
+                  }}
+                  title="Close"
+                  className="p-1.5 rounded-full bg-black/30 hover:bg-black/50 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </div>
 
             {/* Body */}
@@ -1135,10 +1535,18 @@ export default function StatusSection({
               )}
               {detectMediaKind(activeStory) === 'video' && activeStory.media_data && (
                 <video
+                  ref={storyVideoRef}
                   src={activeStory.media_data}
                   controls
                   autoPlay
                   playsInline
+                  onLoadedMetadata={() => {
+                    const dur = storyVideoRef.current?.duration;
+                    if (dur && Number.isFinite(dur) && dur > 0) {
+                      setStoryTotalSec(Math.min(dur, MAX_VIDEO_SECONDS));
+                    }
+                  }}
+                  onEnded={goNextStory}
                   className="max-h-80 w-full rounded-2xl bg-black shadow-lg"
                 />
               )}
@@ -1161,6 +1569,7 @@ export default function StatusSection({
                 <span className="flex items-center gap-1.5 opacity-85">
                   <Shield className="w-3.5 h-3.5" />
                   {activeStory.block_screenshots ? 'Screenshot Protected' : 'Xongjog Story'}
+                  {isPaused && <span className="font-bold">• Paused</span>}
                 </span>
                 {activeStory.username === currentUsername && (
                   <button

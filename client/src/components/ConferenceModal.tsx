@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import type { Socket } from 'socket.io-client';
 import {
   Mic,
@@ -9,9 +9,11 @@ import {
   Users,
   Volume2,
   VolumeX,
-  Subtitles,
   ShieldCheck,
-  Send
+  Send,
+  Copy,
+  Check,
+  Minimize2
 } from 'lucide-react';
 
 export interface ConferenceModalProps {
@@ -19,6 +21,9 @@ export interface ConferenceModalProps {
   confId: string;
   title: string;
   callType: 'audio' | 'video';
+  unlimited?: boolean;
+  minimized?: boolean;
+  onToggleMinimize?: () => void;
   currentUser: { username: string; displayName: string };
   onClose: () => void;
 }
@@ -67,10 +72,15 @@ function RemoteTile({
   );
 
   return (
-    <div className="relative rounded-2xl overflow-hidden bg-[#0f1626] border border-slate-800 flex items-center justify-center min-h-[160px]">
+    <div className="relative rounded-2xl overflow-hidden bg-[#0f1626] border border-slate-800 flex items-center justify-center min-h-[200px] sm:min-h-[240px]">
       <audio ref={audioRef} autoPlay playsInline />
       {hasVideo ? (
-        <video ref={videoRef} autoPlay playsInline className="w-full h-full object-cover" />
+        <video
+          ref={videoRef}
+          autoPlay
+          playsInline
+          className="w-full h-full object-contain bg-black"
+        />
       ) : (
         <div className="flex flex-col items-center justify-center p-6 text-center">
           <div className="w-16 h-16 rounded-full bg-gradient-to-br from-emerald-500 to-teal-700 flex items-center justify-center text-2xl font-bold text-white mb-2">
@@ -94,6 +104,9 @@ export default function ConferenceModal({
   confId,
   title,
   callType,
+  unlimited = false,
+  minimized = false,
+  onToggleMinimize,
   currentUser,
   onClose
 }: ConferenceModalProps) {
@@ -107,11 +120,33 @@ export default function ConferenceModal({
   const [peers, setPeers] = useState<RemotePeerState[]>([]);
   const [micOn, setMicOn] = useState(true);
   const [camOn, setCamOn] = useState(isVideoMode);
-  const [captionsOn, setCaptionsOn] = useState(true);
+  const [hasLocalVideoTrack, setHasLocalVideoTrack] = useState(false);
   const [ttsOn, setTtsOn] = useState(true);
   const [captions, setCaptions] = useState<CaptionEntry[]>([]);
   const [manualText, setManualText] = useState('');
-  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [copiedCode, setCopiedCode] = useState(false);
+
+  const inviteCode = useMemo(() => {
+    const match = `${title} ${confId}`.toUpperCase().match(/XJG-\d{3,6}/);
+    return match ? match[0] : null;
+  }, [confId, title]);
+
+  useEffect(() => {
+    if (
+      !minimized &&
+      isVideoMode &&
+      camOn &&
+      hasLocalVideoTrack &&
+      localVideoRef.current &&
+      localStreamRef.current
+    ) {
+      if (localVideoRef.current.srcObject !== localStreamRef.current) {
+        localVideoRef.current.srcObject = localStreamRef.current;
+      }
+      localVideoRef.current.play().catch(() => {});
+    }
+  }, [minimized, isVideoMode, camOn, hasLocalVideoTrack, peers.length]);
 
   const speakAloud = useCallback(
     (text: string) => {
@@ -138,11 +173,16 @@ export default function ConferenceModal({
       const pc = new RTCPeerConnection(ICE_CONFIG);
       pcsRef.current[targetSocketId] = pc;
 
-      if (localStreamRef.current) {
+      if (localStreamRef.current && localStreamRef.current.getTracks().length > 0) {
         const stream = localStreamRef.current;
         stream.getTracks().forEach((track) => {
           pc.addTrack(track, stream);
         });
+      } else {
+        pc.addTransceiver('audio', { direction: 'recvonly' });
+        if (isVideoMode) {
+          pc.addTransceiver('video', { direction: 'recvonly' });
+        }
       }
 
       pc.ontrack = (event) => {
@@ -178,7 +218,7 @@ export default function ConferenceModal({
 
       return pc;
     },
-    [socket]
+    [isVideoMode, socket]
   );
 
   const cleanupAll = useCallback(() => {
@@ -190,6 +230,7 @@ export default function ConferenceModal({
       localStreamRef.current.getTracks().forEach((t) => t.stop());
       localStreamRef.current = null;
     }
+    setHasLocalVideoTrack(false);
     if ('speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
@@ -198,33 +239,78 @@ export default function ConferenceModal({
   useEffect(() => {
     let cancelled = false;
 
-    const startConference = async () => {
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: true,
-          video: isVideoMode
-            ? { width: 480, height: 360, frameRate: 20, facingMode: 'user' }
-            : false
-        });
-        if (cancelled) {
-          stream.getTracks().forEach((t) => t.stop());
-          return;
-        }
-        localStreamRef.current = stream;
-        if (isVideoMode && localVideoRef.current) {
-          localVideoRef.current.srcObject = stream;
-        }
-
-        socket.emit('conf:join', {
-          confId,
-          callType,
-          displayName: currentUser.displayName
-        });
-      } catch (err: unknown) {
-        setError(
-          err instanceof Error ? err.message : 'Unable to access microphone/camera.'
+    const acquireMediaWithFallback = async (): Promise<MediaStream | null> => {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setNotice(
+          'Camera/Mic API unavailable (requires localhost or HTTPS). Joined in Listen & Type mode.'
         );
+        return null;
       }
+      if (isVideoMode) {
+        try {
+          return await navigator.mediaDevices.getUserMedia({
+            audio: true,
+            video: {
+              width: { ideal: 640 },
+              height: { ideal: 480 },
+              frameRate: { ideal: 24 },
+              facingMode: 'user'
+            }
+          });
+        } catch {
+          try {
+            const audioOnly = await navigator.mediaDevices.getUserMedia({
+              audio: true,
+              video: false
+            });
+            setCamOn(false);
+            setNotice('Camera unavailable or blocked — switched to Voice-only automatically.');
+            return audioOnly;
+          } catch {
+            setCamOn(false);
+            setMicOn(false);
+            setNotice(
+              'Camera & Mic permission blocked in browser — joined in Listen & Type-to-Voice mode.'
+            );
+            return null;
+          }
+        }
+      } else {
+        try {
+          return await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+        } catch {
+          setMicOn(false);
+          setNotice(
+            'Microphone permission blocked in browser — joined in Listen & Type-to-Voice mode.'
+          );
+          return null;
+        }
+      }
+    };
+
+    const startConference = async () => {
+      const stream = await acquireMediaWithFallback();
+      if (cancelled) {
+        stream?.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      localStreamRef.current = stream;
+      const gotVideo = Boolean(stream && stream.getVideoTracks().length > 0 && isVideoMode);
+      setHasLocalVideoTrack(gotVideo);
+
+      if (gotVideo && stream && localVideoRef.current) {
+        localVideoRef.current.srcObject = stream;
+        localVideoRef.current.play().catch(() => {});
+      }
+
+      socket.emit('conf:join', {
+        confId,
+        callType,
+        title,
+        unlimited,
+        maxParticipants: 50,
+        displayName: currentUser.displayName
+      });
     };
 
     const onExistingPeers = async ({
@@ -335,7 +421,7 @@ export default function ConferenceModal({
     };
 
     const onFull = ({ message }: { message: string }) => {
-      setError(message);
+      setNotice(message);
     };
 
     const onCaption = (msg: { sender: string; text: string }) => {
@@ -375,18 +461,28 @@ export default function ConferenceModal({
     currentUser.displayName,
     isVideoMode,
     socket,
-    speakAloud
+    speakAloud,
+    title,
+    unlimited
   ]);
 
   const toggleMic = () => {
     const t = localStreamRef.current?.getAudioTracks()[0];
-    if (t) t.enabled = !micOn;
+    if (!t) {
+      setNotice('Allow microphone in browser site settings (ⓘ icon next to URL) to unmute.');
+      return;
+    }
+    t.enabled = !micOn;
     setMicOn((prev) => !prev);
   };
 
   const toggleCam = () => {
     const t = localStreamRef.current?.getVideoTracks()[0];
-    if (t) t.enabled = !camOn;
+    if (!t) {
+      setNotice('Allow camera in browser site settings (ⓘ icon next to URL) to enable video.');
+      return;
+    }
+    t.enabled = !camOn;
     setCamOn((prev) => !prev);
   };
 
@@ -405,6 +501,7 @@ export default function ConferenceModal({
   };
 
   const totalCount = peers.length + 1;
+  const showLocalVideo = Boolean(isVideoMode && camOn && hasLocalVideoTrack);
   const gridCols =
     totalCount <= 1
       ? 'grid-cols-1 max-w-xl mx-auto'
@@ -412,10 +509,14 @@ export default function ConferenceModal({
       ? 'grid-cols-1 sm:grid-cols-2'
       : totalCount <= 4
       ? 'grid-cols-2'
-      : 'grid-cols-2 md:grid-cols-3';
+      : 'grid-cols-2 md:grid-cols-3 lg:grid-cols-5';
 
   return (
-    <div className="fixed inset-0 z-50 bg-[#070b14] text-slate-100 flex flex-col">
+    <div
+      className={`${
+        minimized ? 'hidden' : 'flex'
+      } fixed inset-0 z-50 bg-[#070b14] text-slate-100 flex-col`}
+    >
       <header className="px-5 py-3.5 border-b border-slate-800 bg-[#0f1626] flex items-center justify-between gap-3">
         <div>
           <h2 className="font-bold text-sm sm:text-base">{title}</h2>
@@ -424,31 +525,74 @@ export default function ConferenceModal({
               <ShieldCheck className="w-3.5 h-3.5" /> WebRTC Mesh
             </span>
             <span>•</span>
-            <span>{isVideoMode ? 'Video Conference' : 'Voice Conference'}</span>
+            <span>
+              {isVideoMode
+                ? 'Video Conference'
+                : unlimited
+                ? 'Unlimited Group Audio Chat'
+                : 'Voice Conference'}
+            </span>
           </div>
         </div>
 
-        <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs font-semibold">
-          <Users className="w-3.5 h-3.5" /> {totalCount} / 6
-        </span>
+        <div className="flex items-center gap-2">
+          {inviteCode && (
+            <button
+              type="button"
+              onClick={() => {
+                navigator.clipboard?.writeText(inviteCode).catch(() => {});
+                setCopiedCode(true);
+                window.setTimeout(() => setCopiedCode(false), 2000);
+              }}
+              title="Copy conference invite code"
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 text-xs font-mono font-bold cursor-pointer transition"
+            >
+              {copiedCode ? (
+                <>
+                  <Check className="w-3.5 h-3.5" /> Copied {inviteCode}
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5" /> Code: {inviteCode}
+                </>
+              )}
+            </button>
+          )}
+
+          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs font-semibold">
+            <Users className="w-3.5 h-3.5" />{' '}
+            {unlimited ? `${totalCount} live (Unlimited)` : `${totalCount} / 50`}
+          </span>
+
+          {onToggleMinimize && (
+            <button
+              type="button"
+              onClick={onToggleMinimize}
+              title="Minimize conference"
+              className="p-2 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+            >
+              <Minimize2 className="w-4 h-4" />
+            </button>
+          )}
+        </div>
       </header>
 
       <div className="relative flex-1 p-4 overflow-y-auto flex flex-col justify-center">
-        {error && (
-          <div className="mb-3 px-4 py-2 rounded-xl bg-red-950/90 border border-red-500/50 text-red-200 text-xs text-center">
-            {error}
+        {notice && (
+          <div className="mb-3 px-4 py-2 rounded-xl bg-amber-950/90 border border-amber-500/50 text-amber-200 text-xs text-center">
+            {notice}
           </div>
         )}
 
         <div className={`grid gap-3 w-full h-full ${gridCols}`}>
-          <div className="relative rounded-2xl overflow-hidden bg-[#0f1626] border border-emerald-500/40 flex items-center justify-center min-h-[160px]">
-            {isVideoMode ? (
+          <div className="relative rounded-2xl overflow-hidden bg-[#0f1626] border border-emerald-500/40 flex items-center justify-center min-h-[200px] sm:min-h-[240px]">
+            {showLocalVideo ? (
               <video
                 ref={localVideoRef}
                 autoPlay
                 muted
                 playsInline
-                className="w-full h-full object-cover scale-x-[-1]"
+                className="w-full h-full object-contain bg-black scale-x-[-1]"
               />
             ) : (
               <div className="flex flex-col items-center justify-center p-6 text-center">
@@ -460,7 +604,7 @@ export default function ConferenceModal({
               </div>
             )}
             <div className="absolute bottom-2 left-2 px-2.5 py-1 rounded-full bg-black/70 text-[11px] font-semibold text-emerald-300">
-              You {!micOn && '(Muted)'}
+              You {!micOn && '(Muted)'} {isVideoMode && !camOn && '(Cam Off)'}
             </div>
           </div>
 
@@ -469,7 +613,7 @@ export default function ConferenceModal({
           ))}
         </div>
 
-        {captionsOn && captions.length > 0 && (
+        {captions.length > 0 && (
           <div className="absolute bottom-4 left-1/2 -translate-x-1/2 w-[92%] max-w-2xl rounded-xl p-3 space-y-1 bg-[#070b14]/90 border border-slate-700 backdrop-blur">
             {captions.map((c) => (
               <div key={c.id} className="text-sm">
@@ -489,7 +633,7 @@ export default function ConferenceModal({
           type="text"
           value={manualText}
           onChange={(e) => setManualText(e.target.value)}
-          placeholder="Type a message to speak aloud to everyone in the conference..."
+          placeholder="Type a message to speak aloud to everyone..."
           className="flex-1 px-3.5 py-2 rounded-xl bg-[#070b14] border border-slate-700 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-emerald-400"
         />
         <button
@@ -522,16 +666,6 @@ export default function ConferenceModal({
             {camOn ? <Video className="w-5 h-5" /> : <VideoOff className="w-5 h-5" />}
           </button>
         )}
-
-        <button
-          type="button"
-          onClick={() => setCaptionsOn((v) => !v)}
-          className={`px-4 py-2.5 rounded-full text-xs font-semibold flex items-center gap-2 cursor-pointer ${
-            captionsOn ? 'bg-sky-600 text-white' : 'bg-slate-800 text-slate-200'
-          }`}
-        >
-          <Subtitles className="w-4 h-4" /> Captions
-        </button>
 
         <button
           type="button"

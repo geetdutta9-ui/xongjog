@@ -1,7 +1,7 @@
 /**
- * FILE: server/index.js
- * PURPOSE: Main Server Entry Point — Express REST API, Socket.IO Hub,
- *          Cloud PostgreSQL Initialization & Production React Static Serving.
+- FILE: server/index.js
+- PURPOSE: Main Server Entry Point — Express REST API, Socket.IO Hub,
+-          Cloud PostgreSQL Initialization & Production React Static Serving.
  */
 
 const path = require('path');
@@ -25,12 +25,12 @@ const server = http.createServer(app);
 
 const io = new Server(server, {
   cors: { origin: true, credentials: true },
-  maxHttpBufferSize: 10e6
+  maxHttpBufferSize: 60e6
 });
 
 // --- SECTION 1: Express Middleware ---
 app.use(cors({ origin: true, credentials: true }));
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({ limit: '60mb' }));
 
 // --- SECTION 2: Mount Modular REST APIs ---
 app.use('/api/auth', authRoutes);
@@ -69,6 +69,15 @@ if (fs.existsSync(clientDist)) {
 
 // --- SECTION 5: Initialize Database & Listen ---
 const PORT = process.env.PORT || 4000;
+
+server.on('error', (err) => {
+  if (err.code === 'EADDRINUSE') {
+    console.error(`[FATAL] Port ${PORT} is already in use. Stop the existing server process first.`);
+  } else {
+    console.error('[FATAL] HTTP server error:', err);
+  }
+  process.exit(1);
+});
 
 db.initDB()
   .then(() => {
