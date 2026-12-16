@@ -10,10 +10,8 @@ import {
   PhoneIncoming,
   Volume2,
   VolumeX,
-  Subtitles,
   ShieldCheck,
-  Send,
-  Accessibility
+  Send
 } from 'lucide-react';
 
 export interface CallPeer {
@@ -30,35 +28,6 @@ export interface CallModalProps {
   direction: 'outgoing' | 'incoming';
   incomingOffer?: RTCSessionDescriptionInit | null;
   onClose: () => void;
-}
-
-interface SpeechRecognitionEventLike {
-  resultIndex: number;
-  results: {
-    length: number;
-    [index: number]: {
-      isFinal: boolean;
-      [index: number]: { transcript: string };
-    };
-  };
-}
-
-interface SpeechRecognitionLike {
-  continuous: boolean;
-  interimResults: boolean;
-  lang: string;
-  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
-  onerror: ((event: { error: string }) => void) | null;
-  start: () => void;
-  stop: () => void;
-}
-
-interface CaptionEntry {
-  id: string;
-  sender: string;
-  text: string;
-  mode: 'voice' | 'text';
-  time: string;
 }
 
 const ICE_CONFIG: RTCConfiguration = {
@@ -94,7 +63,7 @@ export default function CallModal({
   const dcRef = useRef<RTCDataChannel | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
-  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const subtitleTimerRef = useRef<number | null>(null);
 
   const isVideoMode = callType === 'video';
   const targetPeerId = (peer.username || peer.id).trim().toLowerCase();
@@ -105,10 +74,10 @@ export default function CallModal({
   const [micOn, setMicOn] = useState(true);
   const [camOn, setCamOn] = useState(isVideoMode);
   const [hasRemoteVideo, setHasRemoteVideo] = useState(false);
-  const [captionsOn, setCaptionsOn] = useState(true);
   const [ttsOn, setTtsOn] = useState(true);
-  const [highContrast, setHighContrast] = useState(false);
-  const [captions, setCaptions] = useState<CaptionEntry[]>([]);
+  const [activeSubtitle, setActiveSubtitle] = useState<{ sender: string; text: string } | null>(
+    null
+  );
   const [manualText, setManualText] = useState('');
   const [error, setError] = useState('');
 
@@ -124,31 +93,29 @@ export default function CallModal({
     [ttsOn]
   );
 
-  const addCaption = useCallback((sender: string, text: string, mode: 'voice' | 'text') => {
-    setCaptions((prev) => [
-      ...prev.slice(-4),
-      {
-        id: `${Date.now()}-${Math.random()}`,
-        sender,
-        text,
-        mode,
-        time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-      }
-    ]);
+  const showSubtitleBriefly = useCallback((sender: string, text: string) => {
+    setActiveSubtitle({ sender, text });
+    if (subtitleTimerRef.current) {
+      window.clearTimeout(subtitleTimerRef.current);
+    }
+    subtitleTimerRef.current = window.setTimeout(() => {
+      setActiveSubtitle(null);
+    }, 5000);
   }, []);
 
-  const broadcastAssistivePhrase = useCallback(
-    (text: string, mode: 'voice' | 'text') => {
+  const sendTypedVoiceMessage = useCallback(
+    (text: string) => {
       const clean = text.trim();
       if (!clean) return;
 
-      addCaption(currentUser.displayName || currentUser.username, clean, mode);
+      const senderName = currentUser.displayName || currentUser.username;
+      showSubtitleBriefly(senderName, clean);
 
       const payload = {
         type: 'assistive-caption',
-        sender: currentUser.displayName || currentUser.username,
+        sender: senderName,
         text: clean,
-        mode
+        mode: 'text'
       };
 
       if (dcRef.current && dcRef.current.readyState === 'open') {
@@ -157,17 +124,13 @@ export default function CallModal({
         socket.emit('call:caption', { to: targetPeerId, ...payload });
       }
     },
-    [addCaption, currentUser.displayName, currentUser.username, socket, targetPeerId]
+    [currentUser.displayName, currentUser.username, showSubtitleBriefly, socket, targetPeerId]
   );
 
   const cleanupAll = useCallback(() => {
-    if (recognitionRef.current) {
-      try {
-        recognitionRef.current.stop();
-      } catch {
-        // Ignore
-      }
-      recognitionRef.current = null;
+    if (subtitleTimerRef.current) {
+      window.clearTimeout(subtitleTimerRef.current);
+      subtitleTimerRef.current = null;
     }
     if ('speechSynthesis' in window) {
       window.speechSynthesis.cancel();
@@ -200,18 +163,15 @@ export default function CallModal({
         try {
           const msg = JSON.parse(event.data);
           if (msg.type === 'assistive-caption' && msg.text) {
-            const mode = msg.mode === 'voice' ? 'voice' : 'text';
-            addCaption(msg.sender || peer.displayName, msg.text, mode);
-            if (mode === 'text') {
-              speakAloud(msg.text);
-            }
+            showSubtitleBriefly(msg.sender || peer.displayName, msg.text);
+            speakAloud(msg.text);
           }
         } catch {
           // Ignore malformed payloads
         }
       };
     },
-    [addCaption, peer.displayName, speakAloud]
+    [peer.displayName, showSubtitleBriefly, speakAloud]
   );
 
   const startPeerConnection = useCallback(
@@ -335,12 +295,10 @@ export default function CallModal({
       }
     };
 
-    const onRemoteCaption = (msg: { sender: string; text: string; mode?: string }) => {
-      const mode = msg.mode === 'voice' ? 'voice' : 'text';
-      addCaption(msg.sender || peer.displayName, msg.text, mode);
-      if (mode === 'text') {
-        speakAloud(msg.text);
-      }
+    const onRemoteCaption = (msg: { sender: string; text: string }) => {
+      if (!msg?.text) return;
+      showSubtitleBriefly(msg.sender || peer.displayName, msg.text);
+      speakAloud(msg.text);
     };
 
     const onRemoteEnd = () => {
@@ -361,71 +319,15 @@ export default function CallModal({
       cleanupAll();
     };
   }, [
-    addCaption,
     cleanupAll,
     direction,
     onClose,
     peer.displayName,
+    showSubtitleBriefly,
     socket,
     speakAloud,
     startPeerConnection
   ]);
-
-  // Voice-to-Text Live Captions (Web Speech API)
-  useEffect(() => {
-    if (!captionsOn || !micOn || callState !== 'connected') {
-      if (recognitionRef.current) {
-        try {
-          recognitionRef.current.stop();
-        } catch {
-          // Ignore
-        }
-        recognitionRef.current = null;
-      }
-      return;
-    }
-
-    const SpeechCtor =
-      (window as unknown as { SpeechRecognition?: new () => SpeechRecognitionLike })
-        .SpeechRecognition ||
-      (window as unknown as { webkitSpeechRecognition?: new () => SpeechRecognitionLike })
-        .webkitSpeechRecognition;
-
-    if (!SpeechCtor) return;
-
-    const recognition = new SpeechCtor();
-    recognition.continuous = true;
-    recognition.interimResults = false;
-    recognition.lang = 'en-US';
-
-    recognition.onresult = (event) => {
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        if (event.results[i].isFinal) {
-          const transcript = event.results[i][0].transcript.trim();
-          if (transcript) {
-            broadcastAssistivePhrase(transcript, 'voice');
-          }
-        }
-      }
-    };
-
-    recognition.onerror = () => {};
-
-    try {
-      recognition.start();
-      recognitionRef.current = recognition;
-    } catch {
-      // Ignore duplicate start
-    }
-
-    return () => {
-      try {
-        recognition.stop();
-      } catch {
-        // Ignore
-      }
-    };
-  }, [broadcastAssistivePhrase, callState, captionsOn, micOn]);
 
   const toggleMic = () => {
     const track = localStreamRef.current?.getAudioTracks()[0];
@@ -442,7 +344,7 @@ export default function CallModal({
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!manualText.trim()) return;
-    broadcastAssistivePhrase(manualText, 'text');
+    sendTypedVoiceMessage(manualText);
     setManualText('');
   };
 
@@ -455,9 +357,7 @@ export default function CallModal({
       aria-label={`Encrypted ${isVideoMode ? 'video' : 'voice'} call with ${
         peer.displayName || peer.username
       }`}
-      className={`fixed inset-0 z-50 flex flex-col ${
-        highContrast ? 'bg-black text-yellow-300' : 'bg-[#070b14] text-slate-100'
-      }`}
+      className="fixed inset-0 z-50 flex flex-col bg-[#070b14] text-slate-100"
     >
       <audio ref={remoteAudioRef} autoPlay playsInline />
 
@@ -482,20 +382,6 @@ export default function CallModal({
             </div>
           </div>
         </div>
-
-        <button
-          type="button"
-          onClick={() => setHighContrast((prev) => !prev)}
-          aria-pressed={highContrast}
-          title="Toggle High-Contrast Captions"
-          className={`p-2 rounded-lg border text-xs font-semibold cursor-pointer transition ${
-            highContrast
-              ? 'bg-yellow-400 text-black border-yellow-400'
-              : 'bg-slate-900 border-slate-700 text-slate-300 hover:text-white'
-          }`}
-        >
-          <Accessibility className="w-4 h-4" />
-        </button>
       </header>
 
       {/* Main Call Stage */}
@@ -581,29 +467,16 @@ export default function CallModal({
           </div>
         )}
 
-        {captionsOn && captions.length > 0 && (
-          <div
-            aria-live="assertive"
-            className={`absolute bottom-4 left-1/2 -translate-x-1/2 w-[92%] max-w-2xl rounded-xl p-3 space-y-1.5 shadow-2xl border ${
-              highContrast
-                ? 'bg-black border-2 border-yellow-400 text-yellow-200'
-                : 'bg-[#070b14]/90 border-slate-700 text-slate-100 backdrop-blur'
-            }`}
-          >
-            {captions.map((c) => (
-              <div key={c.id} className="text-sm sm:text-base leading-snug">
-                <span className="font-mono text-[11px] uppercase px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 mr-2">
-                  {c.mode}
-                </span>
-                <span className="font-semibold mr-1.5">{c.sender}:</span>
-                <span>{c.text}</span>
-              </div>
-            ))}
+        {/* Single auto-fading subtitle pill (only appears for 5s when Type-to-Voice is used) */}
+        {activeSubtitle && (
+          <div className="absolute bottom-4 left-1/2 -translate-x-1/2 max-w-xl px-4 py-2 rounded-full bg-black/80 border border-slate-700 text-sm text-white backdrop-blur shadow-xl">
+            <span className="font-semibold text-emerald-400 mr-1.5">{activeSubtitle.sender}:</span>
+            <span>{activeSubtitle.text}</span>
           </div>
         )}
       </div>
 
-      {/* Type-to-Voice & Quick Phrases Bar (Works in both Voice & Video calls) */}
+      {/* Type-to-Voice Bar */}
       {callState === 'connected' && (
         <div className="px-4 py-2.5 bg-[#0f1626] border-t border-slate-800 space-y-2">
           <div className="flex items-center gap-2 overflow-x-auto pb-0.5">
@@ -611,7 +484,7 @@ export default function CallModal({
               <button
                 key={phrase}
                 type="button"
-                onClick={() => broadcastAssistivePhrase(phrase, 'text')}
+                onClick={() => sendTypedVoiceMessage(phrase)}
                 className="shrink-0 px-3 py-1 rounded-full bg-[#070b14] hover:bg-slate-800 border border-slate-700 text-xs text-slate-200 cursor-pointer transition"
               >
                 {phrase}
@@ -626,11 +499,11 @@ export default function CallModal({
               onChange={(e) => setManualText(e.target.value)}
               placeholder="Type a message to speak aloud to your peer..."
               aria-label="Type a message to speak aloud"
-              className="flex-1 px-3.5 py-2 rounded-xl bg-[#070b14] border border-slate-700/80 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-sky-400"
+              className="flex-1 px-3.5 py-2 rounded-xl bg-[#070b14] border border-slate-700/80 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-emerald-400"
             />
             <button
               type="submit"
-              className="px-4 py-2 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-600 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+              className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
             >
               <Send className="w-3.5 h-3.5" /> Speak
             </button>
@@ -666,22 +539,9 @@ export default function CallModal({
 
         <button
           type="button"
-          onClick={() => setCaptionsOn((prev) => !prev)}
-          aria-pressed={captionsOn}
-          className={`px-4 py-2.5 rounded-full text-xs sm:text-sm font-semibold flex items-center gap-2 cursor-pointer transition ${
-            captionsOn
-              ? 'bg-sky-600 hover:bg-sky-500 text-white'
-              : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
-          }`}
-        >
-          <Subtitles className="w-4 h-4" />
-          Captions
-        </button>
-
-        <button
-          type="button"
           onClick={() => setTtsOn((prev) => !prev)}
           aria-label={ttsOn ? 'Mute spoken text audio' : 'Unmute spoken text audio'}
+          title={ttsOn ? 'Type-to-Voice Audio ON' : 'Type-to-Voice Audio Muted'}
           className={`p-3 rounded-full cursor-pointer transition ${
             ttsOn ? 'bg-slate-800 hover:bg-slate-700' : 'bg-amber-600 hover:bg-amber-500'
           }`}
