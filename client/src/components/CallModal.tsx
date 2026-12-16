@@ -11,7 +11,9 @@ import {
   Volume2,
   VolumeX,
   ShieldCheck,
-  Send
+  Send,
+  Minimize2,
+  Maximize2
 } from 'lucide-react';
 
 export interface CallPeer {
@@ -27,14 +29,39 @@ export interface CallModalProps {
   callType: 'audio' | 'video';
   direction: 'outgoing' | 'incoming';
   incomingOffer?: RTCSessionDescriptionInit | null;
+  minimized?: boolean;
+  onToggleMinimize?: () => void;
   onClose: () => void;
 }
 
+// STUN + OpenRelay TURN (TCP/UDP/TLS 443) so mobile 4G/5G <-> Wi-Fi calls stay connected
 const ICE_CONFIG: RTCConfiguration = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' }
-  ]
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun.relay.metered.ca:80' },
+    {
+      urls: 'turn:global.relay.metered.ca:80',
+      username: 'e8dd65b92f621963c2765c29',
+      credential: 'uWdWNmkhvyqTWFqZ'
+    },
+    {
+      urls: 'turn:global.relay.metered.ca:80?transport=tcp',
+      username: 'e8dd65b92f621963c2765c29',
+      credential: 'uWdWNmkhvyqTWFqZ'
+    },
+    {
+      urls: 'turn:global.relay.metered.ca:443',
+      username: 'e8dd65b92f621963c2765c29',
+      credential: 'uWdWNmkhvyqTWFqZ'
+    },
+    {
+      urls: 'turns:global.relay.metered.ca:443?transport=tcp',
+      username: 'e8dd65b92f621963c2765c29',
+      credential: 'uWdWNmkhvyqTWFqZ'
+    }
+  ],
+  iceCandidatePoolSize: 4
 };
 
 const QUICK_PHRASES = [
@@ -46,6 +73,84 @@ const QUICK_PHRASES = [
   'Can you repeat that?'
 ];
 
+// Synthesizes a clean phone ringtone (incoming) or soft dialtone (outgoing) with zero external audio files
+function startCallTone(mode: 'incoming' | 'outgoing'): () => void {
+  let ctx: AudioContext | null = null;
+  let timer: number | null = null;
+
+  const playBurst = () => {
+    try {
+      const AudioCtor =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtor) return;
+      if (!ctx) ctx = new AudioCtor();
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
+
+      const now = ctx.currentTime;
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.001, now);
+
+      const osc1 = ctx.createOscillator();
+      const osc2 = ctx.createOscillator();
+      osc1.type = 'sine';
+      osc2.type = 'sine';
+
+      if (mode === 'incoming') {
+        // Classic pleasant dual-tone incoming ring
+        osc1.frequency.setValueAtTime(523.25, now); // C5
+        osc2.frequency.setValueAtTime(659.25, now); // E5
+        gain.gain.exponentialRampToValueAtTime(0.14, now + 0.04);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
+
+        osc1.connect(gain);
+        osc2.connect(gain);
+        gain.connect(ctx.destination);
+
+        osc1.start(now);
+        osc2.start(now);
+        osc1.stop(now + 0.48);
+        osc2.stop(now + 0.48);
+
+        if ('vibrate' in navigator) {
+          navigator.vibrate([260, 140, 260]);
+        }
+      } else {
+        // Soft outgoing ringback tone
+        osc1.frequency.setValueAtTime(440, now);
+        osc2.frequency.setValueAtTime(480, now);
+        gain.gain.exponentialRampToValueAtTime(0.05, now + 0.05);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.75);
+
+        osc1.connect(gain);
+        osc2.connect(gain);
+        gain.connect(ctx.destination);
+
+        osc1.start(now);
+        osc2.start(now);
+        osc1.stop(now + 0.8);
+        osc2.stop(now + 0.8);
+      }
+    } catch {
+      // Ignore browser autoplay block until user interacts
+    }
+  };
+
+  playBurst();
+  timer = window.setInterval(playBurst, mode === 'incoming' ? 1800 : 3000);
+
+  return () => {
+    if (timer) window.clearInterval(timer);
+    if ('vibrate' in navigator) navigator.vibrate(0);
+    if (ctx) {
+      ctx.close().catch(() => {});
+      ctx = null;
+    }
+  };
+}
+
 export default function CallModal({
   socket,
   currentUser,
@@ -53,6 +158,8 @@ export default function CallModal({
   callType,
   direction,
   incomingOffer,
+  minimized = false,
+  onToggleMinimize,
   onClose
 }: CallModalProps) {
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -62,8 +169,10 @@ export default function CallModal({
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const dcRef = useRef<RTCDataChannel | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
+  const remoteStreamRef = useRef<MediaStream | null>(null);
   const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
   const subtitleTimerRef = useRef<number | null>(null);
+  const reconnectTimerRef = useRef<number | null>(null);
 
   const isVideoMode = callType === 'video';
   const targetPeerId = (peer.username || peer.id).trim().toLowerCase();
@@ -80,6 +189,17 @@ export default function CallModal({
   );
   const [manualText, setManualText] = useState('');
   const [error, setError] = useState('');
+
+  // Play incoming ringtone or outgoing dialtone while waiting to connect
+  useEffect(() => {
+    if (callState === 'ringing' && direction === 'incoming') {
+      return startCallTone('incoming');
+    }
+    if (callState === 'connecting' && direction === 'outgoing') {
+      return startCallTone('outgoing');
+    }
+    return undefined;
+  }, [callState, direction]);
 
   const speakAloud = useCallback(
     (text: string) => {
@@ -132,6 +252,10 @@ export default function CallModal({
       window.clearTimeout(subtitleTimerRef.current);
       subtitleTimerRef.current = null;
     }
+    if (reconnectTimerRef.current) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
     if ('speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
@@ -147,6 +271,7 @@ export default function CallModal({
       localStreamRef.current.getTracks().forEach((track) => track.stop());
       localStreamRef.current = null;
     }
+    remoteStreamRef.current = null;
   }, []);
 
   const handleEndCall = useCallback(() => {
@@ -181,8 +306,14 @@ export default function CallModal({
         setCallState('connecting');
 
         const stream = await navigator.mediaDevices.getUserMedia({
-          audio: true,
-          video: isVideoMode ? { width: 640, height: 480, facingMode: 'user' } : false
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true
+          },
+          video: isVideoMode
+            ? { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' }
+            : false
         });
 
         localStreamRef.current = stream;
@@ -198,15 +329,20 @@ export default function CallModal({
         pc.ontrack = (event) => {
           const [remoteStream] = event.streams;
           if (!remoteStream) return;
+          remoteStreamRef.current = remoteStream;
+
           if (remoteAudioRef.current) {
             remoteAudioRef.current.srcObject = remoteStream;
+            remoteAudioRef.current.play().catch(() => {});
           }
           if (event.track.kind === 'video' || remoteStream.getVideoTracks().length > 0) {
             setHasRemoteVideo(true);
             if (remoteVideoRef.current) {
               remoteVideoRef.current.srcObject = remoteStream;
+              remoteVideoRef.current.play().catch(() => {});
             }
           }
+          setError('');
           setCallState('connected');
         };
 
@@ -219,10 +355,31 @@ export default function CallModal({
           }
         };
 
+        // Graceful connection recovery with ICE restart instead of instant error
         pc.onconnectionstatechange = () => {
-          if (pc.connectionState === 'connected') setCallState('connected');
-          if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
-            setError('Peer connection interrupted.');
+          if (pc.connectionState === 'connected') {
+            if (reconnectTimerRef.current) {
+              window.clearTimeout(reconnectTimerRef.current);
+              reconnectTimerRef.current = null;
+            }
+            setError('');
+            setCallState('connected');
+          } else if (pc.connectionState === 'disconnected') {
+            setError('Reconnecting...');
+            if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
+            reconnectTimerRef.current = window.setTimeout(() => {
+              if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed') {
+                if (typeof pc.restartIce === 'function') {
+                  pc.restartIce();
+                }
+                setError('Weak network — attempting to reconnect...');
+              }
+            }, 3500);
+          } else if (pc.connectionState === 'failed') {
+            if (typeof pc.restartIce === 'function') {
+              pc.restartIce();
+            }
+            setError('Network switched or blocked. Reconnecting via relay...');
           }
         };
 
@@ -259,11 +416,20 @@ export default function CallModal({
     [callType, currentUser, incomingOffer, isVideoMode, socket, targetPeerId, wireDataChannel]
   );
 
+  // Re-attach media streams cleanly whenever switching between Fullscreen and Floating PiP
   useEffect(() => {
-    if (isVideoMode && callState !== 'ringing' && localVideoRef.current && localStreamRef.current) {
+    if (localVideoRef.current && localStreamRef.current) {
       localVideoRef.current.srcObject = localStreamRef.current;
     }
-  }, [isVideoMode, callState]);
+    if (remoteVideoRef.current && remoteStreamRef.current) {
+      remoteVideoRef.current.srcObject = remoteStreamRef.current;
+      remoteVideoRef.current.play().catch(() => {});
+    }
+    if (remoteAudioRef.current && remoteStreamRef.current) {
+      remoteAudioRef.current.srcObject = remoteStreamRef.current;
+      remoteAudioRef.current.play().catch(() => {});
+    }
+  }, [isVideoMode, callState, minimized, hasRemoteVideo]);
 
   useEffect(() => {
     if (direction === 'outgoing') {
@@ -350,6 +516,93 @@ export default function CallModal({
 
   const peerInitial = (peer.displayName || peer.username).charAt(0).toUpperCase();
 
+  // FLOATING PICTURE-IN-PICTURE POPUP MODE (Chat & Call at the same time)
+  if (minimized && callState !== 'ringing') {
+    return (
+      <div className="fixed bottom-20 right-3 sm:right-5 z-50 w-56 sm:w-64 rounded-2xl overflow-hidden bg-[#0f1626] text-white border border-emerald-500/50 shadow-2xl">
+        <audio ref={remoteAudioRef} autoPlay playsInline />
+
+        <div
+          onClick={onToggleMinimize}
+          className="relative h-32 bg-black flex items-center justify-center cursor-pointer"
+        >
+          {isVideoMode ? (
+            <>
+              <video
+                ref={remoteVideoRef}
+                autoPlay
+                playsInline
+                className={`w-full h-full object-cover ${hasRemoteVideo ? 'block' : 'hidden'}`}
+              />
+              {!hasRemoteVideo && (
+                <div className="w-14 h-14 rounded-full bg-emerald-600 flex items-center justify-center text-xl font-bold">
+                  {peerInitial}
+                </div>
+              )}
+              <video
+                ref={localVideoRef}
+                autoPlay
+                muted
+                playsInline
+                className="absolute bottom-1.5 right-1.5 w-14 aspect-video rounded-md object-cover border border-slate-600 scale-x-[-1]"
+              />
+            </>
+          ) : (
+            <div className="flex flex-col items-center">
+              <div className="w-12 h-12 rounded-full bg-emerald-600 flex items-center justify-center text-lg font-bold mb-1">
+                {peerInitial}
+              </div>
+              <span className="text-[11px] text-emerald-300 font-medium capitalize">
+                {callState}
+              </span>
+            </div>
+          )}
+
+          <div className="absolute top-1.5 left-2 px-2 py-0.5 rounded-full bg-black/70 text-[10px] font-semibold truncate max-w-[140px]">
+            {peer.displayName || peer.username}
+          </div>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleMinimize?.();
+            }}
+            title="Expand Call"
+            className="absolute top-1.5 right-1.5 p-1 rounded-full bg-black/70 hover:bg-emerald-600 text-white cursor-pointer"
+          >
+            <Maximize2 className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        <div className="px-3 py-2 bg-[#070b14] flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={toggleMic}
+            className={`p-2 rounded-full cursor-pointer ${
+              micOn ? 'bg-slate-800 hover:bg-slate-700' : 'bg-red-600'
+            }`}
+          >
+            {micOn ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
+          </button>
+          <button
+            type="button"
+            onClick={onToggleMinimize}
+            className="flex-1 py-1.5 rounded-full bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold cursor-pointer"
+          >
+            Expand
+          </button>
+          <button
+            type="button"
+            onClick={handleEndCall}
+            className="p-2 rounded-full bg-red-600 hover:bg-red-500 text-white cursor-pointer"
+          >
+            <PhoneOff className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div
       role="dialog"
@@ -362,26 +615,38 @@ export default function CallModal({
       <audio ref={remoteAudioRef} autoPlay playsInline />
 
       {/* Top Bar */}
-      <header className="px-5 py-3.5 border-b border-slate-800/90 bg-[#0f1626] flex items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-emerald-500 to-teal-700 flex items-center justify-center font-bold text-sm text-white">
+      <header className="px-4 sm:px-5 py-3.5 border-b border-slate-800/90 bg-[#0f1626] flex items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-emerald-500 to-teal-700 flex items-center justify-center font-bold text-sm text-white shrink-0">
             {peerInitial}
           </div>
-          <div>
-            <h2 className="font-bold text-sm sm:text-base leading-tight">
+          <div className="min-w-0">
+            <h2 className="font-bold text-sm sm:text-base leading-tight truncate">
               {peer.displayName || peer.username}
             </h2>
             <div className="flex items-center gap-2 text-[11px] font-mono text-slate-400">
               <span className="inline-flex items-center gap-1 text-emerald-400">
-                <ShieldCheck className="w-3.5 h-3.5" /> DTLS-SRTP P2P
+                <ShieldCheck className="w-3.5 h-3.5" /> DTLS-SRTP
               </span>
               <span>•</span>
-              <span>{isVideoMode ? 'Video Call' : 'Voice Call'}</span>
+              <span>{isVideoMode ? 'Video' : 'Voice'}</span>
               <span>•</span>
               <span className="capitalize">{callState}</span>
             </div>
           </div>
         </div>
+
+        {callState !== 'ringing' && onToggleMinimize && (
+          <button
+            type="button"
+            onClick={onToggleMinimize}
+            title="Minimize to Floating Popup (Chat while calling)"
+            className="px-3 py-1.5 rounded-full bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-200 flex items-center gap-1.5 cursor-pointer shrink-0"
+          >
+            <Minimize2 className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Chat &amp; Call</span>
+          </button>
+        )}
       </header>
 
       {/* Main Call Stage */}
@@ -397,7 +662,7 @@ export default function CallModal({
             </div>
             <h3 className="text-lg font-bold">{peer.displayName || peer.username}</h3>
             <p className="text-xs text-slate-400 mt-1 mb-6">
-              Incoming encrypted {isVideoMode ? 'video' : 'voice'} call
+              Incoming encrypted {isVideoMode ? 'video' : 'voice'} call...
             </p>
             <div className="grid grid-cols-2 gap-3">
               <button
@@ -436,7 +701,7 @@ export default function CallModal({
               </div>
             )}
 
-            <div className="absolute top-4 right-4 w-40 sm:w-56 aspect-video rounded-xl overflow-hidden border border-slate-700 bg-[#0f1626] shadow-2xl">
+            <div className="absolute top-4 right-4 w-32 sm:w-52 aspect-video rounded-xl overflow-hidden border border-slate-700 bg-[#0f1626] shadow-2xl">
               <video
                 ref={localVideoRef}
                 autoPlay
@@ -462,12 +727,11 @@ export default function CallModal({
         )}
 
         {error && (
-          <div className="absolute top-4 left-4 max-w-md px-3.5 py-2 rounded-xl bg-red-950/90 border border-red-500/50 text-red-200 text-xs">
+          <div className="absolute top-4 left-4 max-w-md px-3.5 py-2 rounded-xl bg-amber-950/90 border border-amber-500/50 text-amber-200 text-xs">
             {error}
           </div>
         )}
 
-        {/* Single auto-fading subtitle pill (only appears for 5s when Type-to-Voice is used) */}
         {activeSubtitle && (
           <div className="absolute bottom-4 left-1/2 -translate-x-1/2 max-w-xl px-4 py-2 rounded-full bg-black/80 border border-slate-700 text-sm text-white backdrop-blur shadow-xl">
             <span className="font-semibold text-emerald-400 mr-1.5">{activeSubtitle.sender}:</span>
@@ -499,11 +763,11 @@ export default function CallModal({
               onChange={(e) => setManualText(e.target.value)}
               placeholder="Type a message to speak aloud to your peer..."
               aria-label="Type a message to speak aloud"
-              className="flex-1 px-3.5 py-2 rounded-xl bg-[#070b14] border border-slate-700/80 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-emerald-400"
+              className="flex-1 min-w-0 px-3.5 py-2 rounded-xl bg-[#070b14] border border-slate-700/80 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-emerald-400"
             />
             <button
               type="submit"
-              className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+              className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer shrink-0"
             >
               <Send className="w-3.5 h-3.5" /> Speak
             </button>

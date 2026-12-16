@@ -23,3 +23,9 @@
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(148, 163, 184, 0.4);
 }
+/* Prevent chat composer input from clipping send/voice buttons on narrow mobile screens */
+form input[type="text"],
+form input[type="search"],
+form textarea {
+  min-width: 0;
+}
