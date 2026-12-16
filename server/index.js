@@ -25,7 +25,7 @@ const server = http.createServer(app);
 
 const io = new Server(server, {
   cors: { origin: true, credentials: true },
-  maxHttpBufferSize: 10e6 // 10 MB buffer for base64 inline attachments (100 GB uses WebRTC P2P)
+  maxHttpBufferSize: 10e6
 });
 
 // --- SECTION 1: Express Middleware ---
@@ -49,11 +49,20 @@ app.get('/api/health', (_req, res) => {
 // --- SECTION 3: Attach Real-Time WebSocket & WebRTC Hub ---
 attachSocketHub(io, app);
 
-// --- SECTION 4: Serve Built React Frontend in Production (Railway) ---
+// --- SECTION 4: Serve Built React Frontend in Production (Render / Local) ---
 const clientDist = path.join(__dirname, '..', 'client', 'dist');
 if (fs.existsSync(clientDist)) {
   app.use(express.static(clientDist));
-  app.get('/{*splat}', (_req, res) => {
+
+  // SPA fallback for /admin and any client-side route (works on Express 4 & 5)
+  app.use((req, res, next) => {
+    if (
+      req.method !== 'GET' ||
+      req.path.startsWith('/api') ||
+      req.path.startsWith('/socket.io')
+    ) {
+      return next();
+    }
     res.sendFile(path.join(clientDist, 'index.html'));
   });
 }

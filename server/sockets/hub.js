@@ -1,16 +1,61 @@
 /**
-- FILE: server/sockets/hub.js
-- PURPOSE: Scalable Real-Time WebSocket Hub — Per-User Rooms, Presence,
--          Offline-Capable E2EE Direct & Group Messaging, WebRTC Video/Voice
--          & P2P 1GB File Signaling, Sign-to-Voice Caption Relay, and Admin MITM Sniffer.
+ * FILE: server/sockets/hub.js
+ * PURPOSE: Real-Time WebSocket Hub — E2EE Direct & Group Messaging,
+ *          1-on-1 WebRTC Calling, 6-Person Mesh Conference Calls,
+ *          Discord-Style Public Live Rooms, and Admin MITM Sniffer.
  */
 
 const crypto = require('crypto');
 const db = require('../config/db');
 const { verifyToken } = require('../middleware/auth');
 
+const MAX_CONFERENCE_PEERS = 6;
+
 function attachSocketHub(io, app) {
   const onlineSockets = new Map();
+
+  // Discord-Style Public Live Rooms (in-memory, instant drop-in)
+  const liveRooms = new Map([
+    [
+      'general',
+      {
+        id: 'general',
+        name: 'general',
+        topic: 'Open hangout for everyone on Xongjog',
+        messages: []
+      }
+    ],
+    [
+      'tech-talk',
+      {
+        id: 'tech-talk',
+        name: 'tech-talk',
+        topic: 'Coding, networking, security & project demos',
+        messages: []
+      }
+    ],
+    [
+      'campus-lounge',
+      {
+        id: 'campus-lounge',
+        name: 'campus-lounge',
+        topic: 'Casual chat & group study voice sessions',
+        messages: []
+      }
+    ],
+    [
+      'study-hall',
+      {
+        id: 'study-hall',
+        name: 'study-hall',
+        topic: 'Focused study room with audio/video lounge',
+        messages: []
+      }
+    ]
+  ]);
+
+  // Active 6-person WebRTC Mesh Conferences: confId -> Map(socketId -> { socketId, username, displayName, callType })
+  const confRooms = new Map();
 
   const mitmState = {
     holdMode: false,
@@ -21,6 +66,46 @@ function attachSocketHub(io, app) {
   function isUserOnline(username) {
     const set = onlineSockets.get(String(username || '').toLowerCase());
     return Boolean(set && set.size > 0);
+  }
+
+  function getRoomListPayload() {
+    return Array.from(liveRooms.values()).map((r) => {
+      const conf = confRooms.get(`room:${r.id}`);
+      const activeConfPeers = conf ? Array.from(conf.values()) : [];
+      return {
+        id: r.id,
+        name: r.name,
+        topic: r.topic,
+        messageCount: r.messages.length,
+        callCount: activeConfPeers.length,
+        callType: activeConfPeers[0]?.callType || null
+      };
+    });
+  }
+
+  function broadcastRoomList() {
+    io.emit('room:list', getRoomListPayload());
+  }
+
+  function leaveConference(socket) {
+    const confId = socket.data.confId;
+    if (!confId) return;
+    const room = confRooms.get(confId);
+    if (room) {
+      room.delete(socket.id);
+      socket.to(`conf:${confId}`).emit('conf:peer-left', {
+        socketId: socket.id,
+        username: socket.user.username
+      });
+      if (room.size === 0) {
+        confRooms.delete(confId);
+      }
+    }
+    socket.leave(`conf:${confId}`);
+    socket.data.confId = null;
+    if (confId.startsWith('room:')) {
+      broadcastRoomList();
+    }
   }
 
   app.set('io', io);
@@ -124,7 +209,7 @@ function attachSocketHub(io, app) {
       onlineSockets.get(cleanUser).add(socket.id);
     });
 
-    // --- Event A: Direct or Group Encrypted Message (Offline-Capable) ---
+    // --- Event A: Direct or Group Encrypted Message ---
     socket.on('send_encrypted', async (payload) => {
       try {
         const chatType = payload.chatType === 'group' ? 'group' : 'direct';
@@ -140,7 +225,8 @@ function attachSocketHub(io, app) {
           .digest('hex');
 
         const frame = {
-          packetId: payload.packetId || `pkt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          packetId:
+            payload.packetId || `pkt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           chatType,
           roomKey,
           sender: username,
@@ -182,7 +268,7 @@ function attachSocketHub(io, app) {
       });
     });
 
-    // --- Event B2: Snapchat-Style Screenshot / Photo Capture Alert ---
+    // --- Event B2: Screenshot Alert ---
     socket.on('screenshot_alert', async ({ chatType, target, action }) => {
       if (!target) return;
       const alertPayload = {
@@ -206,7 +292,7 @@ function attachSocketHub(io, app) {
       }
     });
 
-    // --- Event C: Direct Call Signaling (call:offer, call:answer, call:ice-candidate, call:caption, call:end) ---
+    // --- Event C: 1-on-1 Direct Call Signaling ---
     socket.on('call:offer', ({ to, from, callType, offer }) => {
       const target = String(to || '').trim().toLowerCase();
       if (!target || !offer) return;
@@ -234,19 +320,13 @@ function attachSocketHub(io, app) {
     socket.on('call:answer', ({ to, answer }) => {
       const target = String(to || '').trim().toLowerCase();
       if (!target || !answer) return;
-      io.to(`user:${target}`).emit('call:answer', {
-        from: username,
-        answer
-      });
+      io.to(`user:${target}`).emit('call:answer', { from: username, answer });
     });
 
     socket.on('call:ice-candidate', ({ to, candidate }) => {
       const target = String(to || '').trim().toLowerCase();
       if (!target || !candidate) return;
-      io.to(`user:${target}`).emit('call:ice-candidate', {
-        from: username,
-        candidate
-      });
+      io.to(`user:${target}`).emit('call:ice-candidate', { from: username, candidate });
     });
 
     socket.on('call:caption', ({ to, sender, text, mode }) => {
@@ -256,7 +336,7 @@ function attachSocketHub(io, app) {
         from: username,
         sender: sender || socket.user.displayName || username,
         text,
-        mode: mode || 'sign'
+        mode: mode || 'text'
       });
     });
 
@@ -278,19 +358,152 @@ function attachSocketHub(io, app) {
       });
     });
 
-    // --- Event D: Accessible Video Call Relay (Sign-to-Voice & Live Captions) ---
-    socket.on('accessibility_caption', ({ to, source, text }) => {
-      const target = String(to || '').trim().toLowerCase();
-      if (!target || !text) return;
-      io.to(`user:${target}`).emit('accessibility_caption', {
-        from: username,
-        source,
-        text,
-        timestamp: Date.now()
+    // --- Event C3: Discord-Style Public Live Rooms ---
+    socket.on('room:list', () => {
+      socket.emit('room:list', getRoomListPayload());
+    });
+
+    socket.on('room:create', ({ name, topic }) => {
+      const slug = String(name || '')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 24);
+      if (!slug) return;
+
+      if (!liveRooms.has(slug)) {
+        liveRooms.set(slug, {
+          id: slug,
+          name: slug,
+          topic: String(topic || 'Public live chatroom').trim().slice(0, 100),
+          messages: []
+        });
+      }
+      broadcastRoomList();
+      socket.emit('room:created', { id: slug });
+    });
+
+    socket.on('room:join', ({ roomId }) => {
+      const room = liveRooms.get(String(roomId || '').trim().toLowerCase());
+      if (!room) return;
+      if (socket.data.liveRoomId && socket.data.liveRoomId !== room.id) {
+        socket.leave(`live:${socket.data.liveRoomId}`);
+      }
+      socket.join(`live:${room.id}`);
+      socket.data.liveRoomId = room.id;
+      socket.emit('room:history', {
+        roomId: room.id,
+        messages: room.messages
       });
     });
 
-    // --- Event E: Client-Reported Cryptographic Rejection (Updates SOC Charts) ---
+    socket.on('room:message', ({ roomId, text, displayName }) => {
+      const room = liveRooms.get(String(roomId || '').trim().toLowerCase());
+      const cleanText = String(text || '').trim().slice(0, 1000);
+      if (!room || !cleanText) return;
+
+      const msg = {
+        id: `rm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        roomId: room.id,
+        sender: username,
+        displayName: displayName || socket.user.displayName || username,
+        text: cleanText,
+        createdAt: new Date().toISOString()
+      };
+      room.messages.push(msg);
+      if (room.messages.length > 80) room.messages.shift();
+
+      io.to(`live:${room.id}`).emit('room:message', msg);
+    });
+
+    // --- Event C4: 6-Person WebRTC Mesh Conference Calls ---
+    socket.on('conf:join', ({ confId, callType, displayName }) => {
+      const cleanId = String(confId || '').trim().toLowerCase();
+      if (!cleanId) return;
+
+      // Leave any previous conference first
+      if (socket.data.confId && socket.data.confId !== cleanId) {
+        leaveConference(socket);
+      }
+
+      if (!confRooms.has(cleanId)) {
+        confRooms.set(cleanId, new Map());
+      }
+      const room = confRooms.get(cleanId);
+
+      if (!room.has(socket.id) && room.size >= MAX_CONFERENCE_PEERS) {
+        socket.emit('conf:full', {
+          confId: cleanId,
+          max: MAX_CONFERENCE_PEERS,
+          message: `Conference room is full (max ${MAX_CONFERENCE_PEERS} participants).`
+        });
+        return;
+      }
+
+      const existingPeers = Array.from(room.values()).filter((p) => p.socketId !== socket.id);
+      const selfEntry = {
+        socketId: socket.id,
+        username,
+        displayName: displayName || socket.user.displayName || username,
+        callType: callType === 'video' ? 'video' : 'audio'
+      };
+
+      room.set(socket.id, selfEntry);
+      socket.join(`conf:${cleanId}`);
+      socket.data.confId = cleanId;
+
+      socket.emit('conf:existing-peers', { confId: cleanId, peers: existingPeers });
+      socket.to(`conf:${cleanId}`).emit('conf:peer-joined', selfEntry);
+
+      if (cleanId.startsWith('room:')) {
+        broadcastRoomList();
+      }
+    });
+
+    socket.on('conf:offer', ({ targetSocketId, offer, callType, displayName }) => {
+      if (!targetSocketId || !offer) return;
+      io.to(targetSocketId).emit('conf:offer', {
+        fromSocketId: socket.id,
+        username,
+        displayName: displayName || socket.user.displayName || username,
+        callType: callType === 'video' ? 'video' : 'audio',
+        offer
+      });
+    });
+
+    socket.on('conf:answer', ({ targetSocketId, answer }) => {
+      if (!targetSocketId || !answer) return;
+      io.to(targetSocketId).emit('conf:answer', {
+        fromSocketId: socket.id,
+        answer
+      });
+    });
+
+    socket.on('conf:ice-candidate', ({ targetSocketId, candidate }) => {
+      if (!targetSocketId || !candidate) return;
+      io.to(targetSocketId).emit('conf:ice-candidate', {
+        fromSocketId: socket.id,
+        candidate
+      });
+    });
+
+    socket.on('conf:caption', ({ confId, sender, text, mode }) => {
+      const cleanId = String(confId || socket.data.confId || '').trim().toLowerCase();
+      if (!cleanId || !text) return;
+      socket.to(`conf:${cleanId}`).emit('conf:caption', {
+        from: username,
+        sender: sender || socket.user.displayName || username,
+        text,
+        mode: mode || 'text'
+      });
+    });
+
+    socket.on('conf:leave', () => {
+      leaveConference(socket);
+    });
+
+    // --- Event E: Client-Reported Cryptographic Rejection ---
     socket.on('security_alert_report', async ({ eventType, details }) => {
       const allowed = ['TAMPER_REJECTED', 'REPLAY_REJECTED', 'SIGNATURE_INVALID'];
       if (!allowed.includes(eventType)) return;
@@ -372,6 +585,8 @@ function attachSocketHub(io, app) {
 
     // --- Disconnect & Presence Cleanup ---
     socket.on('disconnect', async () => {
+      leaveConference(socket);
+
       if (role !== 'admin') {
         const set = onlineSockets.get(username);
         if (set) {
