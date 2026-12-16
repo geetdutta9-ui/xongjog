@@ -30,7 +30,7 @@ interface StatusSectionProps {
   onScreenshotDetected?: (ownerUsername: string) => void;
 }
 
-type ExtendedStatusItem = StatusItem & {
+type ExtendedStatusItem = Omit<StatusItem, 'media_type' | 'viewers'> & {
   media_type?: string;
   viewers?: string[];
 };
@@ -72,9 +72,10 @@ function useSyncedDarkTheme() {
 }
 
 function detectMediaKind(story: ExtendedStatusItem): 'image' | 'video' | 'audio' | 'text' {
-  if (story.media_type === 'video' || story.media_data?.startsWith('data:video/')) return 'video';
-  if (story.media_type === 'audio' || story.media_data?.startsWith('data:audio/')) return 'audio';
-  if (story.media_type === 'image' || story.media_data?.startsWith('data:image/')) return 'image';
+  const mt = String(story.media_type || '');
+  if (mt === 'video' || story.media_data?.startsWith('data:video/')) return 'video';
+  if (mt === 'audio' || story.media_data?.startsWith('data:audio/')) return 'audio';
+  if (mt === 'image' || story.media_data?.startsWith('data:image/')) return 'image';
   return 'text';
 }
 
