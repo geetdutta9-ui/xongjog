@@ -1,9 +1,8 @@
 /**
- * FILE: server/sockets/hub.js
- * PURPOSE: Scalable Real-Time WebSocket Hub — Per-User Rooms, Presence,
- *          Offline-Capable E2EE Direct & Group Messaging, WebRTC Video/Voice
- *          & P2P 1GB File Signaling, Sign-to-Voice Caption Relay, and Admin MITM Sniffer.
- * SYLLABUS: Computer Networks (WebSockets, WebRTC SDP/ICE Signaling, Packet Sniffing, MITM/Replay)
+- FILE: server/sockets/hub.js
+- PURPOSE: Scalable Real-Time WebSocket Hub — Per-User Rooms, Presence,
+-          Offline-Capable E2EE Direct & Group Messaging, WebRTC Video/Voice
+-          & P2P 1GB File Signaling, Sign-to-Voice Caption Relay, and Admin MITM Sniffer.
  */
 
 const crypto = require('crypto');
@@ -11,26 +10,24 @@ const db = require('../config/db');
 const { verifyToken } = require('../middleware/auth');
 
 function attachSocketHub(io, app) {
-  // Active socket sets per username: username -> Set(socketId) (supports multi-tab/multi-device)
   const onlineSockets = new Map();
 
-  // Global Admin SOC MITM Interceptor State
   const mitmState = {
     holdMode: false,
-    heldPackets: new Map(), // packetId -> wirePacket
-    history: []             // Last 40 captured wire frames for Replay Attack testing
+    heldPackets: new Map(),
+    history: []
   };
 
   function isUserOnline(username) {
-    const set = onlineSockets.get(username);
+    const set = onlineSockets.get(String(username || '').toLowerCase());
     return Boolean(set && set.size > 0);
   }
 
-  // Expose helpers to Express REST routes
   app.set('io', io);
   app.set('isUserOnline', isUserOnline);
   app.set('revokeUser', (targetUsername) => {
-    const sockets = onlineSockets.get(targetUsername);
+    const key = String(targetUsername || '').toLowerCase();
+    const sockets = onlineSockets.get(key);
     if (!sockets) return;
     for (const sid of sockets) {
       io.to(sid).emit('session_revoked', {
@@ -39,11 +36,10 @@ function attachSocketHub(io, app) {
       const sock = io.sockets.sockets.get(sid);
       if (sock) sock.disconnect(true);
     }
-    onlineSockets.delete(targetUsername);
-    io.emit('presence_update', { username: targetUsername, online: false });
+    onlineSockets.delete(key);
+    io.emit('presence_update', { username: key, online: false });
   });
 
-  // Helper: Emit live packet telemetry to all connected Admin SOC consoles
   function emitSniffer(event) {
     io.to('admin:soc').emit('sniffer_event', {
       timestamp: new Date().toISOString(),
@@ -51,12 +47,15 @@ function attachSocketHub(io, app) {
     });
   }
 
-  // Helper: Persist encrypted message in DB & deliver to online receiver(s)
   async function persistAndDeliver(frame) {
     const saved = await db.saveMessage(frame);
 
     emitSniffer({
-      type: frame.wasTampered ? 'TAMPERED_FRAME' : frame.chatType === 'group' ? 'GROUP_AES_FRAME' : 'AES_DATA_FRAME',
+      type: frame.wasTampered
+        ? 'TAMPERED_FRAME'
+        : frame.chatType === 'group'
+        ? 'GROUP_AES_FRAME'
+        : 'AES_DATA_FRAME',
       packetId: frame.packetId,
       sender: frame.sender,
       receiver: frame.receiver,
@@ -75,10 +74,9 @@ function attachSocketHub(io, app) {
       const groupId = Number(frame.receiver);
       const members = await db.getGroupMemberUsernames(groupId);
       members.forEach((uname) => {
-        io.to(`user:${uname}`).emit('encrypted_message', outbound);
+        io.to(`user:${String(uname).toLowerCase()}`).emit('encrypted_message', outbound);
       });
     } else {
-      // Ensure both users have each other in contacts for seamless inbox discovery
       await db.addContact(frame.sender, frame.receiver);
       io.to(`user:${frame.receiver}`).emit('encrypted_message', outbound);
       io.to(`user:${frame.sender}`).emit('message_persisted', outbound);
@@ -90,7 +88,10 @@ function attachSocketHub(io, app) {
     const token = socket.handshake.auth?.token;
     const user = verifyToken(token);
     if (!user) return next(new Error('Unauthorized socket connection'));
-    socket.user = user;
+    socket.user = {
+      ...user,
+      username: String(user.username || '').toLowerCase()
+    };
     next();
   });
 
@@ -114,6 +115,14 @@ function attachSocketHub(io, app) {
         summary: `@${username} established authenticated WebSocket tunnel`
       });
     }
+
+    socket.on('user:register', (registeredUser) => {
+      const cleanUser = String(registeredUser || username).trim().toLowerCase();
+      if (!cleanUser || role === 'admin') return;
+      socket.join(`user:${cleanUser}`);
+      if (!onlineSockets.has(cleanUser)) onlineSockets.set(cleanUser, new Set());
+      onlineSockets.get(cleanUser).add(socket.id);
+    });
 
     // --- Event A: Direct or Group Encrypted Message (Offline-Capable) ---
     socket.on('send_encrypted', async (payload) => {
@@ -151,7 +160,6 @@ function attachSocketHub(io, app) {
         mitmState.history.unshift(frame);
         if (mitmState.history.length > 40) mitmState.history.pop();
 
-        // If Admin SOC enabled MITM Intercept Mode, pause delivery mid-flight
         if (mitmState.holdMode) {
           mitmState.heldPackets.set(frame.packetId, frame);
           io.to('admin:soc').emit('sniffer_packet_held', frame);
@@ -167,7 +175,11 @@ function attachSocketHub(io, app) {
     // --- Event B: Live Typing Indicator ---
     socket.on('typing', ({ to, isTyping }) => {
       if (!to) return;
-      io.to(`user:${to}`).emit('peer_typing', { from: username, isTyping: Boolean(isTyping) });
+      const target = String(to).trim().toLowerCase();
+      io.to(`user:${target}`).emit('peer_typing', {
+        from: username,
+        isTyping: Boolean(isTyping)
+      });
     });
 
     // --- Event B2: Snapchat-Style Screenshot / Photo Capture Alert ---
@@ -176,7 +188,7 @@ function attachSocketHub(io, app) {
       const alertPayload = {
         from: username,
         chatType: chatType === 'group' ? 'group' : 'direct',
-        target: String(target),
+        target: String(target).toLowerCase(),
         action: action || 'took a screenshot',
         timestamp: new Date().toISOString()
       };
@@ -184,45 +196,95 @@ function attachSocketHub(io, app) {
       if (chatType === 'group') {
         const members = await db.getGroupMemberUsernames(Number(target));
         members.forEach((uname) => {
-          if (uname !== username) {
-            io.to(`user:${uname}`).emit('screenshot_alert', alertPayload);
+          const cleanMember = String(uname).toLowerCase();
+          if (cleanMember !== username) {
+            io.to(`user:${cleanMember}`).emit('screenshot_alert', alertPayload);
           }
         });
       } else {
-        io.to(`user:${target}`).emit('screenshot_alert', alertPayload);
+        io.to(`user:${String(target).toLowerCase()}`).emit('screenshot_alert', alertPayload);
       }
     });
 
-    // --- Event C: WebRTC Signaling (Video/Voice Calls + P2P 1GB File DataChannels) ---
-    // Channels: 'call' (video/audio) or 'file' (P2P large file streaming)
+    // --- Event C: Direct Call Signaling (call:offer, call:answer, call:ice-candidate, call:caption, call:end) ---
+    socket.on('call:offer', ({ to, from, callType, offer }) => {
+      const target = String(to || '').trim().toLowerCase();
+      if (!target || !offer) return;
+      const mode = callType === 'video' ? 'video' : 'audio';
+      const callerInfo = {
+        id: username,
+        username,
+        displayName: from?.displayName || socket.user.displayName || username
+      };
+
+      io.to(`user:${target}`).emit('call:offer', {
+        from: callerInfo,
+        callType: mode,
+        offer
+      });
+
+      emitSniffer({
+        type: 'WEBRTC_SIGNAL',
+        sender: username,
+        receiver: target,
+        summary: `WebRTC P2P ${mode === 'video' ? 'Video' : 'Voice'} Call offer (${username} -> ${target}) [DTLS-SRTP]`
+      });
+    });
+
+    socket.on('call:answer', ({ to, answer }) => {
+      const target = String(to || '').trim().toLowerCase();
+      if (!target || !answer) return;
+      io.to(`user:${target}`).emit('call:answer', {
+        from: username,
+        answer
+      });
+    });
+
+    socket.on('call:ice-candidate', ({ to, candidate }) => {
+      const target = String(to || '').trim().toLowerCase();
+      if (!target || !candidate) return;
+      io.to(`user:${target}`).emit('call:ice-candidate', {
+        from: username,
+        candidate
+      });
+    });
+
+    socket.on('call:caption', ({ to, sender, text, mode }) => {
+      const target = String(to || '').trim().toLowerCase();
+      if (!target || !text) return;
+      io.to(`user:${target}`).emit('call:caption', {
+        from: username,
+        sender: sender || socket.user.displayName || username,
+        text,
+        mode: mode || 'sign'
+      });
+    });
+
+    socket.on('call:end', ({ to }) => {
+      const target = String(to || '').trim().toLowerCase();
+      if (!target) return;
+      io.to(`user:${target}`).emit('call:end', { from: username });
+    });
+
+    // --- Event C2: WebRTC P2P Large File Signaling ---
     socket.on('webrtc_signal', ({ to, channel = 'call', data }) => {
-      if (!to || !data) return;
-      io.to(`user:${to}`).emit('webrtc_signal', {
+      const target = String(to || '').trim().toLowerCase();
+      if (!target || !data) return;
+      io.to(`user:${target}`).emit('webrtc_signal', {
         from: username,
         fromDisplay: socket.user.displayName,
         channel,
         data
       });
-
-      if (data.type === 'call-request' || data.type === 'file-offer') {
-        emitSniffer({
-          type: 'WEBRTC_SIGNAL',
-          sender: username,
-          receiver: to,
-          summary:
-            data.type === 'call-request'
-              ? `WebRTC P2P ${data.video ? 'Video' : 'Voice'} Call initiated (${username} -> ${to}) [DTLS-SRTP]`
-              : `WebRTC P2P Large File Offer: "${data.fileName}" (${(data.fileSize / 1048576).toFixed(1)} MB)`
-        });
-      }
     });
 
     // --- Event D: Accessible Video Call Relay (Sign-to-Voice & Live Captions) ---
     socket.on('accessibility_caption', ({ to, source, text }) => {
-      if (!to || !text) return;
-      io.to(`user:${to}`).emit('accessibility_caption', {
+      const target = String(to || '').trim().toLowerCase();
+      if (!target || !text) return;
+      io.to(`user:${target}`).emit('accessibility_caption', {
         from: username,
-        source, // 'sign' (MediaPipe hand gesture) or 'speech' (Web Speech STT)
+        source,
         text,
         timestamp: Date.now()
       });
