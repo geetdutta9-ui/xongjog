@@ -4,10 +4,11 @@
  *          Cloud PostgreSQL Initialization & Production React Static Serving.
  */
 
-require('dotenv').config();
+const path = require('path');
+require('dotenv').config({ path: path.join(__dirname, '.env') });
+
 const express = require('express');
 const http = require('http');
-const path = require('path');
 const fs = require('fs');
 const cors = require('cors');
 const { Server } = require('socket.io');
@@ -24,12 +25,12 @@ const server = http.createServer(app);
 
 const io = new Server(server, {
   cors: { origin: true, credentials: true },
-  maxHttpBufferSize: 5e6 // 5 MB max for small offline encrypted attachments (1 GB+ uses WebRTC P2P)
+  maxHttpBufferSize: 10e6 // 10 MB buffer for base64 inline attachments (100 GB uses WebRTC P2P)
 });
 
 // --- SECTION 1: Express Middleware ---
 app.use(cors({ origin: true, credentials: true }));
-app.use(express.json({ limit: '5mb' }));
+app.use(express.json({ limit: '10mb' }));
 
 // --- SECTION 2: Mount Modular REST APIs ---
 app.use('/api/auth', authRoutes);

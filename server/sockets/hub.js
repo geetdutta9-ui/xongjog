@@ -170,6 +170,29 @@ function attachSocketHub(io, app) {
       io.to(`user:${to}`).emit('peer_typing', { from: username, isTyping: Boolean(isTyping) });
     });
 
+    // --- Event B2: Snapchat-Style Screenshot / Photo Capture Alert ---
+    socket.on('screenshot_alert', async ({ chatType, target, action }) => {
+      if (!target) return;
+      const alertPayload = {
+        from: username,
+        chatType: chatType === 'group' ? 'group' : 'direct',
+        target: String(target),
+        action: action || 'took a screenshot',
+        timestamp: new Date().toISOString()
+      };
+
+      if (chatType === 'group') {
+        const members = await db.getGroupMemberUsernames(Number(target));
+        members.forEach((uname) => {
+          if (uname !== username) {
+            io.to(`user:${uname}`).emit('screenshot_alert', alertPayload);
+          }
+        });
+      } else {
+        io.to(`user:${target}`).emit('screenshot_alert', alertPayload);
+      }
+    });
+
     // --- Event C: WebRTC Signaling (Video/Voice Calls + P2P 1GB File DataChannels) ---
     // Channels: 'call' (video/audio) or 'file' (P2P large file streaming)
     socket.on('webrtc_signal', ({ to, channel = 'call', data }) => {

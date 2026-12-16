@@ -1,26 +1,26 @@
 /**
  * FILE: server/config/db.js
- * PURPOSE: Normalized PostgreSQL Schema + Query Layer (Railway/Neon Cloud Postgres)
- *          with automatic Local In-Memory fallback for zero-config local testing.
- * SYLLABUS: DBMS (3NF Normalization, Foreign Keys, Indexing, Zero-Knowledge Storage)
+ * PURPOSE: Normalized PostgreSQL Schema + Query Layer (Neon/Railway Cloud Postgres)
+ *          with automatic Local In-Memory fallback.
  */
 
 const { Pool } = require('pg');
 const crypto = require('crypto');
 
+const MAX_GROUP_MEMBERS = 3000;
 const usePostgres = Boolean(process.env.DATABASE_URL);
 let pool = null;
 
-// Local in-memory store used automatically when DATABASE_URL is empty
 const mem = {
-  users: new Map(),         // username -> user record
-  contacts: new Map(),      // ownerUsername -> Set(contactUsername)
-  messages: [],             // Direct & Group encrypted messages
-  groups: new Map(),        // groupId -> group record
-  groupMembers: [],         // { group_id, username, role, wrapped_group_key }
-  channels: new Map(),      // channelId -> { ...channel, posts: [] }
-  statuses: [],             // 24h ephemeral statuses
-  events: [],               // Security telemetry & attack logs
+  users: new Map(),
+  contacts: new Map(),
+  messages: [],
+  groups: new Map(),
+  groupMembers: [],
+  groupRequests: [],
+  channels: new Map(),
+  statuses: [],
+  events: [],
   seq: { user: 1, msg: 1, grp: 1, ch: 1, post: 1, st: 1, ev: 1 }
 };
 
@@ -36,7 +36,7 @@ function hashPassword(password, salt) {
   return crypto.pbkdf2Sync(password, salt, 100000, 32, 'sha256').toString('hex');
 }
 
-// --- SECTION 2: Initialize Normalized Tables & Seed Default Admin/Channel ---
+// --- SECTION 2: Initialize Normalized Tables ---
 async function initDB() {
   if (usePostgres) {
     await pool.query(`
@@ -44,7 +44,8 @@ async function initDB() {
         id SERIAL PRIMARY KEY,
         username VARCHAR(40) UNIQUE NOT NULL,
         display_name VARCHAR(80) NOT NULL,
-        bio VARCHAR(160) DEFAULT 'Available on CipherWire Pro E2EE',
+        email VARCHAR(120) UNIQUE,
+        bio VARCHAR(160) DEFAULT 'Available on Xongjog E2EE',
         password_hash TEXT NOT NULL,
         salt TEXT NOT NULL,
         role VARCHAR(20) NOT NULL DEFAULT 'user',
@@ -58,6 +59,8 @@ async function initDB() {
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       );
 
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS email VARCHAR(120) UNIQUE;
+
       CREATE TABLE IF NOT EXISTS contacts (
         owner_username VARCHAR(40) NOT NULL,
         contact_username VARCHAR(40) NOT NULL,
@@ -70,8 +73,21 @@ async function initDB() {
         name VARCHAR(80) NOT NULL,
         description VARCHAR(160) DEFAULT 'End-to-End Encrypted Group',
         created_by VARCHAR(40) NOT NULL,
+        require_admin_approval BOOLEAN NOT NULL DEFAULT FALSE,
+        admin_only_messaging BOOLEAN NOT NULL DEFAULT FALSE,
+        allow_members_to_add BOOLEAN NOT NULL DEFAULT TRUE,
+        allow_members_to_edit BOOLEAN NOT NULL DEFAULT FALSE,
+        is_searchable BOOLEAN NOT NULL DEFAULT TRUE,
+        max_members INT NOT NULL DEFAULT 3000,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       );
+
+      ALTER TABLE groups ADD COLUMN IF NOT EXISTS require_admin_approval BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE groups ADD COLUMN IF NOT EXISTS admin_only_messaging BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE groups ADD COLUMN IF NOT EXISTS allow_members_to_add BOOLEAN NOT NULL DEFAULT TRUE;
+      ALTER TABLE groups ADD COLUMN IF NOT EXISTS allow_members_to_edit BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE groups ADD COLUMN IF NOT EXISTS is_searchable BOOLEAN NOT NULL DEFAULT TRUE;
+      ALTER TABLE groups ADD COLUMN IF NOT EXISTS max_members INT NOT NULL DEFAULT 3000;
 
       CREATE TABLE IF NOT EXISTS group_members (
         group_id INT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
@@ -79,6 +95,14 @@ async function initDB() {
         role VARCHAR(20) DEFAULT 'member',
         wrapped_group_key TEXT NOT NULL,
         joined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (group_id, username)
+      );
+
+      CREATE TABLE IF NOT EXISTS group_join_requests (
+        group_id INT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+        username VARCHAR(40) NOT NULL,
+        invited_by VARCHAR(40) NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         PRIMARY KEY (group_id, username)
       );
 
@@ -127,8 +151,30 @@ async function initDB() {
         display_name VARCHAR(80) NOT NULL,
         content VARCHAR(280) NOT NULL,
         bg_theme VARCHAR(40) DEFAULT 'indigo',
+        media_type VARCHAR(16) DEFAULT 'text',
+        media_data TEXT,
+        duration_hours INT DEFAULT 24,
+        is_pinned BOOLEAN DEFAULT FALSE,
+        privacy VARCHAR(20) DEFAULT 'everyone',
+        excluded_users TEXT DEFAULT '[]',
+        block_screenshots BOOLEAN DEFAULT FALSE,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         expires_at TIMESTAMP NOT NULL
+      );
+
+      ALTER TABLE statuses ADD COLUMN IF NOT EXISTS media_type VARCHAR(16) DEFAULT 'text';
+      ALTER TABLE statuses ADD COLUMN IF NOT EXISTS media_data TEXT;
+      ALTER TABLE statuses ADD COLUMN IF NOT EXISTS duration_hours INT DEFAULT 24;
+      ALTER TABLE statuses ADD COLUMN IF NOT EXISTS is_pinned BOOLEAN DEFAULT FALSE;
+      ALTER TABLE statuses ADD COLUMN IF NOT EXISTS privacy VARCHAR(20) DEFAULT 'everyone';
+      ALTER TABLE statuses ADD COLUMN IF NOT EXISTS excluded_users TEXT DEFAULT '[]';
+      ALTER TABLE statuses ADD COLUMN IF NOT EXISTS block_screenshots BOOLEAN DEFAULT FALSE;
+
+      CREATE TABLE IF NOT EXISTS status_views (
+        status_id INT NOT NULL REFERENCES statuses(id) ON DELETE CASCADE,
+        viewer_username VARCHAR(40) NOT NULL,
+        viewed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (status_id, viewer_username)
       );
 
       CREATE TABLE IF NOT EXISTS security_events (
@@ -144,7 +190,6 @@ async function initDB() {
     console.log('[DB] Local In-Memory Mode active (add DATABASE_URL to .env for cloud Postgres).');
   }
 
-  // Seed default Security Administrator account
   const adminUser = (process.env.ADMIN_USERNAME || 'admin').trim();
   const adminPass = process.env.ADMIN_PASSWORD || 'Admin@123';
   if (!(await findUser(adminUser))) {
@@ -158,33 +203,21 @@ async function initDB() {
     });
     console.log(`[DB] Seeded Admin account -> "${adminUser}" / "${adminPass}"`);
   }
-
-  // Seed one default official broadcast channel
-  const allChannels = await listChannels();
-  if (allChannels.length === 0) {
-    const ch = await createChannel({
-      handle: 'cipherwire_sec',
-      name: 'CipherWire Security Advisories',
-      description: 'Official cryptographic updates, protocol announcements & campus notices.',
-      ownerUsername: adminUser
-    });
-    await addChannelPost({
-      channelId: ch.id,
-      author: adminUser,
-      content: 'Welcome to CipherWire Pro! All 1-on-1 chats, files, and groups are protected by RSA-2048 + AES-256-GCM with Zero-Knowledge Key Vaults and Accessible Sign-to-Voice WebRTC calls.'
-    });
-  }
 }
 
 // --- SECTION 3: Users & Zero-Knowledge Key Vault ---
 async function createUser(data) {
   if (!usePostgres) {
-    if (mem.users.has(data.username)) throw new Error('Username already taken');
+    if (mem.users.has(data.username)) throw new Error('Xongjog ID already taken');
+    if (data.email && Array.from(mem.users.values()).some((u) => u.email === data.email)) {
+      throw new Error('Email already registered');
+    }
     const u = {
       id: mem.seq.user++,
       username: data.username,
       display_name: data.displayName || data.username,
-      bio: 'Available on CipherWire Pro E2EE',
+      email: data.email || null,
+      bio: 'Available on Xongjog E2EE',
       password_hash: data.passwordHash,
       salt: data.salt,
       role: data.role || 'user',
@@ -203,12 +236,13 @@ async function createUser(data) {
 
   const { rows } = await pool.query(
     `INSERT INTO users
-      (username, display_name, password_hash, salt, role, rsa_enc_pub, rsa_sign_pub, encrypted_vault, vault_iv, vault_salt)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+      (username, display_name, email, password_hash, salt, role, rsa_enc_pub, rsa_sign_pub, encrypted_vault, vault_iv, vault_salt)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
      RETURNING *`,
     [
       data.username,
       data.displayName || data.username,
+      data.email || null,
       data.passwordHash,
       data.salt,
       data.role || 'user',
@@ -225,6 +259,57 @@ async function createUser(data) {
 async function findUser(username) {
   if (!usePostgres) return mem.users.get(username) || null;
   const { rows } = await pool.query('SELECT * FROM users WHERE username = $1', [username]);
+  return rows[0] || null;
+}
+
+async function findUserByEmail(email) {
+  const clean = (email || '').trim().toLowerCase();
+  if (!clean) return null;
+  if (!usePostgres) {
+    return Array.from(mem.users.values()).find((u) => u.email === clean) || null;
+  }
+  const { rows } = await pool.query('SELECT * FROM users WHERE LOWER(email) = $1', [clean]);
+  return rows[0] || null;
+}
+
+async function resetUserPasswordAndVault(username, data) {
+  if (!usePostgres) {
+    const u = mem.users.get(username);
+    if (!u || u.role === 'admin') return null;
+    u.password_hash = data.passwordHash;
+    u.salt = data.salt;
+    u.rsa_enc_pub = data.rsaEncPub;
+    u.rsa_sign_pub = data.rsaSignPub;
+    u.encrypted_vault = data.encryptedVault;
+    u.vault_iv = data.vaultIv;
+    u.vault_salt = data.vaultSalt;
+    u.last_seen = new Date().toISOString();
+    return u;
+  }
+
+  const { rows } = await pool.query(
+    `UPDATE users
+     SET password_hash = $1,
+         salt = $2,
+         rsa_enc_pub = $3,
+         rsa_sign_pub = $4,
+         encrypted_vault = $5,
+         vault_iv = $6,
+         vault_salt = $7,
+         last_seen = CURRENT_TIMESTAMP
+     WHERE username = $8 AND role != 'admin'
+     RETURNING *`,
+    [
+      data.passwordHash,
+      data.salt,
+      data.rsaEncPub,
+      data.rsaSignPub,
+      data.encryptedVault,
+      data.vaultIv,
+      data.vaultSalt,
+      username
+    ]
+  );
   return rows[0] || null;
 }
 
@@ -345,6 +430,17 @@ async function getContacts(owner) {
   return rows.map(sanitizePublicUser);
 }
 
+async function removeContact(owner, contact) {
+  if (!usePostgres) {
+    if (mem.contacts.has(owner)) mem.contacts.get(owner).delete(contact);
+    return;
+  }
+  await pool.query(
+    'DELETE FROM contacts WHERE owner_username = $1 AND contact_username = $2',
+    [owner, contact]
+  );
+}
+
 // --- SECTION 5: Persistent Encrypted Direct & Group Messages ---
 function directRoomKey(a, b) {
   return ['dm', ...[a, b].sort()].join(':');
@@ -429,6 +525,22 @@ async function markRoomRead(roomKey, readerUsername) {
   );
 }
 
+async function getMessageByPacketId(packetId) {
+  if (!usePostgres) {
+    return mem.messages.find((m) => m.packet_id === packetId) || null;
+  }
+  const { rows } = await pool.query('SELECT * FROM messages WHERE packet_id = $1 LIMIT 1', [packetId]);
+  return rows[0] || null;
+}
+
+async function deleteMessagePermanent(packetId) {
+  if (!usePostgres) {
+    mem.messages = mem.messages.filter((m) => m.packet_id !== packetId);
+    return;
+  }
+  await pool.query('DELETE FROM messages WHERE packet_id = $1', [packetId]);
+}
+
 async function getRecentEncryptedAudit(limit = 30) {
   if (!usePostgres) return [...mem.messages].reverse().slice(0, limit);
   const { rows } = await pool.query(
@@ -439,35 +551,320 @@ async function getRecentEncryptedAudit(limit = 30) {
   return rows;
 }
 
-// --- SECTION 6: Encrypted Groups ---
-async function createGroup({ name, description, createdBy, members }) {
+// --- SECTION 6: Encrypted Groups (3,000 Members, Roles, Permissions, Search & Destroy) ---
+async function createGroup({
+  name,
+  description,
+  createdBy,
+  members,
+  requireAdminApproval = false,
+  adminOnlyMessaging = false,
+  allowMembersToAdd = true,
+  allowMembersToEdit = false,
+  isSearchable = true
+}) {
+  if (members.length > MAX_GROUP_MEMBERS) {
+    throw new Error(`Groups support a maximum of ${MAX_GROUP_MEMBERS} members.`);
+  }
+
   if (!usePostgres) {
     const id = mem.seq.grp++;
-    const g = { id, name, description: description || 'E2EE Group', created_by: createdBy, created_at: new Date().toISOString() };
+    const g = {
+      id,
+      name,
+      description: description || 'E2EE Group',
+      created_by: createdBy,
+      require_admin_approval: Boolean(requireAdminApproval),
+      admin_only_messaging: Boolean(adminOnlyMessaging),
+      allow_members_to_add: Boolean(allowMembersToAdd),
+      allow_members_to_edit: Boolean(allowMembersToEdit),
+      is_searchable: Boolean(isSearchable),
+      max_members: MAX_GROUP_MEMBERS,
+      created_at: new Date().toISOString()
+    };
     mem.groups.set(id, g);
     members.forEach((m) => {
       mem.groupMembers.push({
         group_id: id,
         username: m.username,
-        role: m.username === createdBy ? 'admin' : 'member',
-        wrapped_group_key: m.wrappedGroupKey
+        role: m.username === createdBy ? 'owner' : 'member',
+        wrapped_group_key: m.wrappedGroupKey,
+        joined_at: new Date().toISOString()
       });
     });
     return g;
   }
 
   const { rows } = await pool.query(
-    `INSERT INTO groups (name, description, created_by) VALUES ($1, $2, $3) RETURNING *`,
-    [name, description || 'E2EE Group', createdBy]
+    `INSERT INTO groups
+      (name, description, created_by, require_admin_approval, admin_only_messaging,
+       allow_members_to_add, allow_members_to_edit, is_searchable, max_members)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
+    [
+      name,
+      description || 'E2EE Group',
+      createdBy,
+      Boolean(requireAdminApproval),
+      Boolean(adminOnlyMessaging),
+      Boolean(allowMembersToAdd),
+      Boolean(allowMembersToEdit),
+      Boolean(isSearchable),
+      MAX_GROUP_MEMBERS
+    ]
   );
   const group = rows[0];
   for (const m of members) {
     await pool.query(
-      `INSERT INTO group_members (group_id, username, role, wrapped_group_key) VALUES ($1,$2,$3,$4)`,
-      [group.id, m.username, m.username === createdBy ? 'admin' : 'member', m.wrappedGroupKey]
+      `INSERT INTO group_members (group_id, username, role, wrapped_group_key)
+       VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,
+      [group.id, m.username, m.username === createdBy ? 'owner' : 'member', m.wrappedGroupKey]
     );
   }
   return group;
+}
+
+async function searchGroups(query, username) {
+  const q = (query || '').trim().toLowerCase();
+  if (!usePostgres) {
+    return Array.from(mem.groups.values())
+      .filter((g) => g.is_searchable !== false)
+      .filter((g) => !q || g.name.toLowerCase().includes(q) || (g.description || '').toLowerCase().includes(q))
+      .map((g) => {
+        const members = mem.groupMembers.filter((m) => m.group_id === g.id);
+        return {
+          id: g.id,
+          name: g.name,
+          description: g.description,
+          createdBy: g.created_by,
+          memberCount: members.length,
+          maxMembers: g.max_members || MAX_GROUP_MEMBERS,
+          isMember: members.some((m) => m.username === username),
+          hasRequested: mem.groupRequests.some((r) => r.group_id === g.id && r.username === username)
+        };
+      })
+      .slice(0, 20);
+  }
+
+  const { rows } = await pool.query(
+    `SELECT g.id, g.name, g.description, g.created_by, g.max_members,
+            (SELECT COUNT(*)::int FROM group_members gm WHERE gm.group_id = g.id) AS member_count,
+            EXISTS(SELECT 1 FROM group_members gm WHERE gm.group_id = g.id AND gm.username = $1) AS is_member,
+            EXISTS(SELECT 1 FROM group_join_requests r WHERE r.group_id = g.id AND r.username = $1) AS has_requested
+     FROM groups g
+     WHERE g.is_searchable = TRUE
+       AND ($2 = '' OR LOWER(g.name) LIKE $3 OR LOWER(g.description) LIKE $3)
+     ORDER BY member_count DESC, g.id DESC
+     LIMIT 20`,
+    [username, q, `%${q}%`]
+  );
+  return rows.map((r) => ({
+    id: r.id,
+    name: r.name,
+    description: r.description,
+    createdBy: r.created_by,
+    memberCount: r.member_count,
+    maxMembers: r.max_members || MAX_GROUP_MEMBERS,
+    isMember: Boolean(r.is_member),
+    hasRequested: Boolean(r.has_requested)
+  }));
+}
+
+async function getGroupById(groupId) {
+  const gid = Number(groupId);
+  if (!usePostgres) return mem.groups.get(gid) || null;
+  const { rows } = await pool.query('SELECT * FROM groups WHERE id = $1', [gid]);
+  return rows[0] || null;
+}
+
+async function getGroupMembership(groupId, username) {
+  const gid = Number(groupId);
+  if (!usePostgres) {
+    return mem.groupMembers.find((gm) => gm.group_id === gid && gm.username === username) || null;
+  }
+  const { rows } = await pool.query(
+    'SELECT * FROM group_members WHERE group_id = $1 AND username = $2',
+    [gid, username]
+  );
+  return rows[0] || null;
+}
+
+async function getGroupAdmins(groupId) {
+  const gid = Number(groupId);
+  if (!usePostgres) {
+    return mem.groupMembers.filter(
+      (gm) => gm.group_id === gid && (gm.role === 'owner' || gm.role === 'admin')
+    );
+  }
+  const { rows } = await pool.query(
+    `SELECT * FROM group_members
+     WHERE group_id = $1 AND role IN ('owner', 'admin')
+     ORDER BY CASE role WHEN 'owner' THEN 1 ELSE 2 END, joined_at ASC`,
+    [gid]
+  );
+  return rows;
+}
+
+async function getGroupMemberCount(groupId) {
+  const gid = Number(groupId);
+  if (!usePostgres) {
+    return mem.groupMembers.filter((gm) => gm.group_id === gid).length;
+  }
+  const { rows } = await pool.query(
+    'SELECT COUNT(*)::int AS c FROM group_members WHERE group_id = $1',
+    [gid]
+  );
+  return rows[0].c;
+}
+
+async function addGroupMember(groupId, username, wrappedGroupKey, role = 'member') {
+  const gid = Number(groupId);
+  const count = await getGroupMemberCount(gid);
+  if (count >= MAX_GROUP_MEMBERS) {
+    throw new Error(`This group has reached the ${MAX_GROUP_MEMBERS}-member limit.`);
+  }
+
+  if (!usePostgres) {
+    if (mem.groupMembers.some((gm) => gm.group_id === gid && gm.username === username)) {
+      throw new Error(`@${username} is already in this group.`);
+    }
+    mem.groupMembers.push({
+      group_id: gid,
+      username,
+      role,
+      wrapped_group_key: wrappedGroupKey,
+      joined_at: new Date().toISOString()
+    });
+    mem.groupRequests = mem.groupRequests.filter(
+      (r) => !(r.group_id === gid && r.username === username)
+    );
+    return;
+  }
+
+  await pool.query(
+    `INSERT INTO group_members (group_id, username, role, wrapped_group_key)
+     VALUES ($1,$2,$3,$4) ON CONFLICT (group_id, username) DO NOTHING`,
+    [gid, username, role, wrappedGroupKey]
+  );
+  await pool.query(
+    'DELETE FROM group_join_requests WHERE group_id = $1 AND username = $2',
+    [gid, username]
+  );
+}
+
+async function createGroupJoinRequest(groupId, username, invitedBy) {
+  const gid = Number(groupId);
+  if (!usePostgres) {
+    const exists = mem.groupRequests.some((r) => r.group_id === gid && r.username === username);
+    if (!exists) {
+      mem.groupRequests.push({
+        group_id: gid,
+        username,
+        invited_by: invitedBy,
+        created_at: new Date().toISOString()
+      });
+    }
+    return;
+  }
+  await pool.query(
+    `INSERT INTO group_join_requests (group_id, username, invited_by)
+     VALUES ($1,$2,$3) ON CONFLICT (group_id, username) DO NOTHING`,
+    [gid, username, invitedBy]
+  );
+}
+
+async function removeGroupJoinRequest(groupId, username) {
+  const gid = Number(groupId);
+  if (!usePostgres) {
+    mem.groupRequests = mem.groupRequests.filter(
+      (r) => !(r.group_id === gid && r.username === username)
+    );
+    return;
+  }
+  await pool.query(
+    'DELETE FROM group_join_requests WHERE group_id = $1 AND username = $2',
+    [gid, username]
+  );
+}
+
+async function updateGroupMemberRole(groupId, username, newRole) {
+  const gid = Number(groupId);
+  if (!usePostgres) {
+    const gm = mem.groupMembers.find((x) => x.group_id === gid && x.username === username);
+    if (gm) gm.role = newRole;
+    return;
+  }
+  await pool.query(
+    'UPDATE group_members SET role = $1 WHERE group_id = $2 AND username = $3',
+    [newRole, gid, username]
+  );
+}
+
+async function removeGroupMember(groupId, username) {
+  const gid = Number(groupId);
+  if (!usePostgres) {
+    mem.groupMembers = mem.groupMembers.filter(
+      (gm) => !(gm.group_id === gid && gm.username === username)
+    );
+    return;
+  }
+  await pool.query(
+    'DELETE FROM group_members WHERE group_id = $1 AND username = $2',
+    [gid, username]
+  );
+}
+
+async function deleteGroup(groupId) {
+  const gid = Number(groupId);
+  const roomKey = `group:${gid}`;
+  if (!usePostgres) {
+    mem.groups.delete(gid);
+    mem.groupMembers = mem.groupMembers.filter((gm) => gm.group_id !== gid);
+    mem.groupRequests = mem.groupRequests.filter((r) => r.group_id !== gid);
+    mem.messages = mem.messages.filter((m) => m.room_key !== roomKey);
+    return;
+  }
+  await pool.query('DELETE FROM messages WHERE room_key = $1', [roomKey]);
+  await pool.query('DELETE FROM groups WHERE id = $1', [gid]);
+}
+
+async function updateGroupSettings(groupId, patch) {
+  const gid = Number(groupId);
+  if (!usePostgres) {
+    const g = mem.groups.get(gid);
+    if (!g) return null;
+    if (typeof patch.name === 'string' && patch.name.trim()) g.name = patch.name.trim();
+    if (typeof patch.description === 'string') g.description = patch.description.trim();
+    if (typeof patch.requireAdminApproval === 'boolean') g.require_admin_approval = patch.requireAdminApproval;
+    if (typeof patch.adminOnlyMessaging === 'boolean') g.admin_only_messaging = patch.adminOnlyMessaging;
+    if (typeof patch.allowMembersToAdd === 'boolean') g.allow_members_to_add = patch.allowMembersToAdd;
+    if (typeof patch.allowMembersToEdit === 'boolean') g.allow_members_to_edit = patch.allowMembersToEdit;
+    if (typeof patch.isSearchable === 'boolean') g.is_searchable = patch.isSearchable;
+    return g;
+  }
+
+  const current = await getGroupById(gid);
+  if (!current) return null;
+  const nextName = typeof patch.name === 'string' && patch.name.trim() ? patch.name.trim() : current.name;
+  const nextDesc = typeof patch.description === 'string' ? patch.description.trim() : current.description;
+  const nextApproval =
+    typeof patch.requireAdminApproval === 'boolean' ? patch.requireAdminApproval : current.require_admin_approval;
+  const nextAdminOnly =
+    typeof patch.adminOnlyMessaging === 'boolean' ? patch.adminOnlyMessaging : current.admin_only_messaging;
+  const nextAllowAdd =
+    typeof patch.allowMembersToAdd === 'boolean' ? patch.allowMembersToAdd : current.allow_members_to_add;
+  const nextAllowEdit =
+    typeof patch.allowMembersToEdit === 'boolean' ? patch.allowMembersToEdit : current.allow_members_to_edit;
+  const nextSearchable =
+    typeof patch.isSearchable === 'boolean' ? patch.isSearchable : current.is_searchable;
+
+  const { rows } = await pool.query(
+    `UPDATE groups
+     SET name = $1, description = $2, require_admin_approval = $3, admin_only_messaging = $4,
+         allow_members_to_add = $5, allow_members_to_edit = $6, is_searchable = $7
+     WHERE id = $8 RETURNING *`,
+    [nextName, nextDesc, nextApproval, nextAdminOnly, nextAllowAdd, nextAllowEdit, nextSearchable, gid]
+  );
+  return rows[0];
 }
 
 async function getUserGroups(username) {
@@ -475,37 +872,121 @@ async function getUserGroups(username) {
     const myMemberships = mem.groupMembers.filter((gm) => gm.username === username);
     return myMemberships.map((gm) => {
       const g = mem.groups.get(gm.group_id);
-      const memberNames = mem.groupMembers
-        .filter((x) => x.group_id === gm.group_id)
-        .map((x) => x.username);
+      const rawMembers = mem.groupMembers.filter((x) => x.group_id === gm.group_id);
+      const memberDetails = rawMembers.map((x) => {
+        const u = mem.users.get(x.username);
+        return {
+          username: x.username,
+          displayName: u?.display_name || x.username,
+          role: x.role || (x.username === g.created_by ? 'owner' : 'member'),
+          rsaEncPub: u?.rsa_enc_pub || ''
+        };
+      });
+      const isAdminOrOwner = gm.role === 'owner' || gm.role === 'admin' || g.created_by === username;
+      const pendingRequests = isAdminOrOwner
+        ? mem.groupRequests
+            .filter((r) => r.group_id === gm.group_id)
+            .map((r) => {
+              const u = mem.users.get(r.username);
+              return {
+                username: r.username,
+                displayName: u?.display_name || r.username,
+                invitedBy: r.invited_by,
+                rsaEncPub: u?.rsa_enc_pub || '',
+                createdAt: r.created_at
+              };
+            })
+        : [];
+
       return {
         id: g.id,
         name: g.name,
         description: g.description,
         createdBy: g.created_by,
+        requireAdminApproval: Boolean(g.require_admin_approval),
+        adminOnlyMessaging: Boolean(g.admin_only_messaging),
+        allowMembersToAdd: g.allow_members_to_add !== false,
+        allowMembersToEdit: Boolean(g.allow_members_to_edit),
+        isSearchable: g.is_searchable !== false,
+        maxMembers: g.max_members || MAX_GROUP_MEMBERS,
+        myRole: gm.role || (g.created_by === username ? 'owner' : 'member'),
         wrappedGroupKey: gm.wrapped_group_key,
-        members: memberNames
+        memberCount: rawMembers.length,
+        members: rawMembers.map((x) => x.username),
+        memberDetails,
+        pendingRequests
       };
     });
   }
 
-  const { rows } = await pool.query(
-    `SELECT g.id, g.name, g.description, g.created_by, gm.wrapped_group_key,
-            ARRAY(SELECT username FROM group_members WHERE group_id = g.id) AS members
+  const { rows: groupRows } = await pool.query(
+    `SELECT g.id, g.name, g.description, g.created_by,
+            g.require_admin_approval, g.admin_only_messaging,
+            g.allow_members_to_add, g.allow_members_to_edit, g.is_searchable,
+            g.max_members, gm.role AS my_role, gm.wrapped_group_key
      FROM group_members gm
      JOIN groups g ON g.id = gm.group_id
      WHERE gm.username = $1
      ORDER BY g.id DESC`,
     [username]
   );
-  return rows.map((r) => ({
-    id: r.id,
-    name: r.name,
-    description: r.description,
-    createdBy: r.created_by,
-    wrappedGroupKey: r.wrapped_group_key,
-    members: r.members
-  }));
+
+  const results = [];
+  for (const g of groupRows) {
+    const { rows: mRows } = await pool.query(
+      `SELECT gm.username, gm.role, u.display_name, u.rsa_enc_pub
+       FROM group_members gm
+       LEFT JOIN users u ON u.username = gm.username
+       WHERE gm.group_id = $1
+       ORDER BY CASE gm.role WHEN 'owner' THEN 1 WHEN 'admin' THEN 2 ELSE 3 END, gm.joined_at ASC`,
+      [g.id]
+    );
+
+    const isAdminOrOwner = g.my_role === 'owner' || g.my_role === 'admin' || g.created_by === username;
+    let pendingRequests = [];
+    if (isAdminOrOwner) {
+      const { rows: reqRows } = await pool.query(
+        `SELECT r.username, r.invited_by, r.created_at, u.display_name, u.rsa_enc_pub
+         FROM group_join_requests r
+         LEFT JOIN users u ON u.username = r.username
+         WHERE r.group_id = $1
+         ORDER BY r.created_at ASC`,
+        [g.id]
+      );
+      pendingRequests = reqRows.map((r) => ({
+        username: r.username,
+        displayName: r.display_name || r.username,
+        invitedBy: r.invited_by,
+        rsaEncPub: r.rsa_enc_pub || '',
+        createdAt: r.created_at
+      }));
+    }
+
+    results.push({
+      id: g.id,
+      name: g.name,
+      description: g.description,
+      createdBy: g.created_by,
+      requireAdminApproval: Boolean(g.require_admin_approval),
+      adminOnlyMessaging: Boolean(g.admin_only_messaging),
+      allowMembersToAdd: g.allow_members_to_add !== false,
+      allowMembersToEdit: Boolean(g.allow_members_to_edit),
+      isSearchable: g.is_searchable !== false,
+      maxMembers: g.max_members || MAX_GROUP_MEMBERS,
+      myRole: g.my_role || (g.created_by === username ? 'owner' : 'member'),
+      wrappedGroupKey: g.wrapped_group_key,
+      memberCount: mRows.length,
+      members: mRows.map((m) => m.username),
+      memberDetails: mRows.map((m) => ({
+        username: m.username,
+        displayName: m.display_name || m.username,
+        role: m.role || (m.username === g.created_by ? 'owner' : 'member'),
+        rsaEncPub: m.rsa_enc_pub || ''
+      })),
+      pendingRequests
+    });
+  }
+  return results;
 }
 
 async function getGroupMemberUsernames(groupId) {
@@ -518,7 +999,7 @@ async function getGroupMemberUsernames(groupId) {
   return rows.map((r) => r.username);
 }
 
-// --- SECTION 7: Broadcast Channels ---
+// --- SECTION 7: Legacy Broadcast Channels ---
 async function createChannel({ handle, name, description, ownerUsername }) {
   const cleanHandle = handle.toLowerCase().replace(/[^a-z0-9_]/g, '');
   if (!usePostgres) {
@@ -587,39 +1068,144 @@ async function addChannelPost({ channelId, author, content }) {
   return rows[0];
 }
 
-// --- SECTION 8: 24-Hour Ephemeral Statuses ---
-async function createStatus({ username, displayName, content, bgTheme }) {
-  const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+// --- SECTION 8: Ephemeral Stories & Statuses (Telegram + WhatsApp Hybrid) ---
+async function createStatus({
+  username,
+  displayName,
+  content,
+  bgTheme = 'indigo',
+  mediaType = 'text',
+  mediaData = null,
+  durationHours = 24,
+  isPinned = false,
+  privacy = 'everyone',
+  excludedUsers = [],
+  blockScreenshots = false
+}) {
+  const hrs = [6, 12, 24, 48].includes(Number(durationHours)) ? Number(durationHours) : 24;
+  const expiresAt = isPinned
+    ? new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString()
+    : new Date(Date.now() + hrs * 60 * 60 * 1000).toISOString();
+  const excludedJson = JSON.stringify(Array.isArray(excludedUsers) ? excludedUsers : []);
+
   if (!usePostgres) {
     const st = {
       id: mem.seq.st++,
       username,
       display_name: displayName,
-      content,
-      bg_theme: bgTheme || 'indigo',
+      content: content || '',
+      bg_theme: bgTheme,
+      media_type: mediaType,
+      media_data: mediaData,
+      duration_hours: hrs,
+      is_pinned: Boolean(isPinned),
+      privacy,
+      excluded_users: excludedJson,
+      block_screenshots: Boolean(blockScreenshots),
+      viewers: [],
       created_at: new Date().toISOString(),
       expires_at: expiresAt
     };
     mem.statuses.unshift(st);
     return st;
   }
+
   const { rows } = await pool.query(
-    `INSERT INTO statuses (username, display_name, content, bg_theme, expires_at)
-     VALUES ($1,$2,$3,$4,$5) RETURNING *`,
-    [username, displayName, content, bgTheme || 'indigo', expiresAt]
+    `INSERT INTO statuses
+      (username, display_name, content, bg_theme, media_type, media_data,
+       duration_hours, is_pinned, privacy, excluded_users, block_screenshots, expires_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
+    [
+      username,
+      displayName,
+      content || '',
+      bgTheme,
+      mediaType,
+      mediaData,
+      hrs,
+      Boolean(isPinned),
+      privacy,
+      excludedJson,
+      Boolean(blockScreenshots),
+      expiresAt
+    ]
   );
-  return rows[0];
+  return { ...rows[0], viewers: [] };
 }
 
-async function getActiveStatuses() {
+async function getActiveStatuses(viewerUsername) {
   const now = new Date();
+  const viewerContacts = new Set((await getContacts(viewerUsername)).map((c) => c.username));
+
+  const filterVisible = (list) =>
+    list.filter((s) => {
+      if (!s.is_pinned && new Date(s.expires_at) <= now) return false;
+      if (s.username === viewerUsername) return true;
+      let excluded = [];
+      try {
+        excluded = JSON.parse(s.excluded_users || '[]');
+      } catch {
+        excluded = [];
+      }
+      if (excluded.includes(viewerUsername)) return false;
+      if (s.privacy === 'contacts' && !viewerContacts.has(s.username)) return false;
+      return true;
+    });
+
   if (!usePostgres) {
-    return mem.statuses.filter((s) => new Date(s.expires_at) > now);
+    return filterVisible(mem.statuses).map((s) => ({
+      ...s,
+      viewers: s.username === viewerUsername ? s.viewers || [] : [],
+      view_count: (s.viewers || []).length
+    }));
   }
+
   const { rows } = await pool.query(
-    `SELECT * FROM statuses WHERE expires_at > CURRENT_TIMESTAMP ORDER BY id DESC LIMIT 40`
+    `SELECT * FROM statuses
+     WHERE is_pinned = TRUE OR expires_at > CURRENT_TIMESTAMP
+     ORDER BY is_pinned DESC, id DESC LIMIT 60`
   );
-  return rows;
+  const visible = filterVisible(rows);
+
+  const hydrated = [];
+  for (const s of visible) {
+    const { rows: vRows } = await pool.query(
+      'SELECT viewer_username, viewed_at FROM status_views WHERE status_id = $1 ORDER BY viewed_at DESC',
+      [s.id]
+    );
+    hydrated.push({
+      ...s,
+      view_count: vRows.length,
+      viewers: s.username === viewerUsername ? vRows.map((v) => v.viewer_username) : []
+    });
+  }
+  return hydrated;
+}
+
+async function markStatusViewed(statusId, viewerUsername) {
+  const sid = Number(statusId);
+  if (!usePostgres) {
+    const st = mem.statuses.find((s) => s.id === sid);
+    if (st && st.username !== viewerUsername) {
+      if (!st.viewers) st.viewers = [];
+      if (!st.viewers.includes(viewerUsername)) st.viewers.unshift(viewerUsername);
+    }
+    return;
+  }
+  await pool.query(
+    `INSERT INTO status_views (status_id, viewer_username)
+     VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+    [sid, viewerUsername]
+  );
+}
+
+async function deleteStatus(statusId, ownerUsername) {
+  const sid = Number(statusId);
+  if (!usePostgres) {
+    mem.statuses = mem.statuses.filter((s) => !(s.id === sid && s.username === ownerUsername));
+    return;
+  }
+  await pool.query('DELETE FROM statuses WHERE id = $1 AND username = $2', [sid, ownerUsername]);
 }
 
 // --- SECTION 9: SOC Security Telemetry & Chart Analytics ---
@@ -651,7 +1237,6 @@ async function getAdminTelemetry() {
     events = rows;
   }
 
-  // Build 6-bucket live traffic series for Recharts area/bar charts
   const now = Date.now();
   const buckets = [];
   for (let i = 5; i >= 0; i--) {
@@ -684,22 +1269,40 @@ async function getAdminTelemetry() {
 }
 
 module.exports = {
+  MAX_GROUP_MEMBERS,
   hashPassword,
   initDB,
   createUser,
   findUser,
+  findUserByEmail,
+  resetUserPasswordAndVault,
   searchUsers,
   touchLastSeen,
   getAllUsersForAdmin,
   setUserBan,
   addContact,
   getContacts,
+  removeContact,
   directRoomKey,
   saveMessage,
   getMessagesForRoom,
   markRoomRead,
+  getMessageByPacketId,
+  deleteMessagePermanent,
   getRecentEncryptedAudit,
   createGroup,
+  searchGroups,
+  getGroupById,
+  getGroupMembership,
+  getGroupAdmins,
+  getGroupMemberCount,
+  addGroupMember,
+  createGroupJoinRequest,
+  removeGroupJoinRequest,
+  updateGroupMemberRole,
+  removeGroupMember,
+  deleteGroup,
+  updateGroupSettings,
   getUserGroups,
   getGroupMemberUsernames,
   createChannel,
@@ -707,6 +1310,8 @@ module.exports = {
   addChannelPost,
   createStatus,
   getActiveStatuses,
+  markStatusViewed,
+  deleteStatus,
   logEvent,
   getAdminTelemetry
 };

@@ -1,8 +1,6 @@
 /**
  * FILE: server/routes/ai.js
- * PURPOSE: Embedded @CipherAI Assistant endpoint powered by Google Gemini API
- *          (Free Tier: gemini-3.5-flash-lite) with smart built-in fallback.
- * PRIVACY: Opt-in only — never accesses E2EE messages unless user explicitly invokes @CipherAI.
+ * PURPOSE: Fast @XongjogAI Assistant + Instant Private Multilingual Translator
  */
 
 const express = require('express');
@@ -11,82 +9,165 @@ const { requireAuth } = require('../middleware/auth');
 const router = express.Router();
 router.use(requireAuth);
 
-const SYSTEM_PROMPT = `You are @CipherAI, an intelligent, concise assistant built inside CipherWire Pro (an End-to-End Encrypted messenger with RSA-2048, AES-256-GCM, WebRTC P2P video/file transfer, and MediaPipe Sign-to-Voice accessibility for blind and non-speaking users).
-Answer clearly, help with coding, academics, general questions, or translate into English, Hindi, or Assamese when asked. Keep replies crisp and readable in a chat bubble.`;
+const LANG_CODES = {
+  english: 'en',
+  assamese: 'as',
+  hindi: 'hi',
+  bengali: 'bn',
+  nepali: 'ne',
+  spanish: 'es',
+  french: 'fr',
+  german: 'de',
+  japanese: 'ja',
+  korean: 'ko',
+  chinese: 'zh-CN',
+  arabic: 'ar',
+  russian: 'ru',
+  portuguese: 'pt',
+  tamil: 'ta',
+  telugu: 'te',
+  marathi: 'mr',
+  gujarati: 'gu',
+  punjabi: 'pa',
+  urdu: 'ur'
+};
 
-function offlineFallbackReply(prompt) {
-  const lower = prompt.toLowerCase();
-  if (lower.includes('rsa') || lower.includes('aes') || lower.includes('encrypt')) {
-    return 'CipherWire Pro uses Hybrid Cryptography: each message is encrypted with a 256-bit AES-GCM key and a unique 96-bit IV, that AES key is wrapped using RSA-2048 OAEP, and every frame is signed with RSA-SHA256 to defeat MITM tampering.';
+async function callGemini(systemPrompt, userPrompt, opts = {}) {
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) return null;
+
+  const {
+    fast = false,
+    maxOutputTokens = fast ? 120 : 800,
+    timeoutMs = fast ? 7000 : 20000
+  } = opts;
+
+  const envModel = (process.env.GEMINI_MODEL || '').trim();
+  const preferred = fast
+    ? ['gemini-3.5-flash-lite', 'gemini-3.8-flash', envModel]
+    : [envModel, 'gemini-3.8-flash', 'gemini-3.5-flash-lite'];
+
+  const models = Array.from(new Set(preferred.filter(Boolean)));
+  let lastError = 'Gemini API request failed';
+
+  for (const model of models) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    try {
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(timeoutMs),
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+          generationConfig: {
+            temperature: fast ? 0.1 : 0.4,
+            maxOutputTokens
+          }
+        })
+      });
+
+      if (response.ok) {
+        const data = await response.json();
+        const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+        if (text) return text.trim();
+      } else {
+        const errBody = await response.text().catch(() => '');
+        lastError = `HTTP ${response.status}: ${errBody.slice(0, 180)}`;
+      }
+    } catch (err) {
+      lastError = err.name === 'TimeoutError' ? `Timed out on ${model}` : err.message;
+    }
   }
-  if (lower.includes('blind') || lower.includes('sign') || lower.includes('gesture') || lower.includes('video')) {
-    return 'During a WebRTC Video Call, toggle "Sign-to-Voice": Google MediaPipe analyzes hand gestures locally in the browser and converts them into spoken audio via Web Speech Synthesis for visually impaired users, while Voice-to-Captions transcribes speech for non-speaking/deaf users.';
-  }
-  if (lower.includes('1gb') || lower.includes('file') || lower.includes('p2p')) {
-    return 'Small files (<= 2 MB) are AES-GCM encrypted and stored in PostgreSQL for offline delivery. Large files (up to 1 GB+) stream directly peer-to-peer in 64 KB chunks over an encrypted WebRTC DataChannel—using 0 MB of server RAM.';
-  }
-  return `[Offline Helper Mode] I received: "${prompt}". To unlock full live LLM answers (coding, Assamese/Hindi translation & general knowledge), paste your free Google AI Studio key into GEMINI_API_KEY in .env and restart the server!`;
+
+  throw new Error(lastError);
 }
 
+async function fallbackTranslate(text, targetLang) {
+  const tl = LANG_CODES[targetLang.toLowerCase()] || 'en';
+  const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(text)}`;
+  const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
+  if (!res.ok) throw new Error('Fallback translator unavailable');
+  const data = await res.json();
+  const translated = Array.isArray(data?.[0])
+    ? data[0].map((part) => (Array.isArray(part) ? part[0] : '')).join('')
+    : text;
+  const detectedLang = typeof data?.[2] === 'string' ? data[2].toUpperCase() : 'AUTO';
+  return { translated: translated.trim() || text, detectedLang };
+}
+
+// --- SECTION 1: @XongjogAI Chat Assistant ---
 router.post('/chat', async (req, res) => {
   try {
-    const prompt = (req.body.prompt || '').trim();
-    const history = Array.isArray(req.body.history) ? req.body.history.slice(-6) : [];
-
+    const prompt = String(req.body.prompt || '').trim();
     if (!prompt) {
       return res.status(400).json({ error: 'Prompt cannot be empty.' });
     }
 
     const apiKey = (process.env.GEMINI_API_KEY || '').trim();
-    const model = (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim();
-
     if (!apiKey) {
       return res.json({
-        reply: offlineFallbackReply(prompt),
-        provider: 'local-fallback'
+        reply:
+          `[Offline Mode] I received: "${prompt}".\n\n` +
+          `Add GEMINI_API_KEY=your_key to server/.env and restart the server to unlock live @XongjogAI.`
       });
     }
 
-    const contents = [
-      ...history.map((h) => ({
-        role: h.role === 'assistant' ? 'model' : 'user',
-        parts: [{ text: String(h.text || '') }]
-      })),
-      { role: 'user', parts: [{ text: prompt }] }
-    ];
+    const reply = await callGemini(
+      'You are @XongjogAI, a helpful, concise assistant inside Xongjog (an end-to-end encrypted messaging app built in Assam). You understand English, Assamese (including Romanized Assamese), Hindi/Hinglish, Bengali, and global languages.',
+      prompt,
+      { fast: false }
+    );
 
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-    const apiRes = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': apiKey
-      },
-      body: JSON.stringify({
-        system_instruction: { parts: [{ text: SYSTEM_PROMPT }] },
-        contents
-      })
-    });
+    res.json({ reply: reply || 'No response generated.' });
+  } catch (err) {
+    res.status(500).json({ error: `AI error: ${err.message}` });
+  }
+});
 
-    const data = await apiRes.json();
-    if (!apiRes.ok) {
-      console.warn('[CipherAI API Warning]', data?.error?.message || apiRes.status);
-      return res.json({
-        reply: offlineFallbackReply(prompt),
-        provider: 'fallback-after-api-limit'
-      });
+// --- SECTION 2: Instant Private Any-Language Translator ---
+router.post('/translate', async (req, res) => {
+  try {
+    const text = String(req.body.text || '').trim();
+    const targetLang = String(req.body.targetLang || 'English').trim();
+
+    if (!text) {
+      return res.status(400).json({ error: 'Message text is empty.' });
     }
 
-    const reply =
-      data?.candidates?.[0]?.content?.parts?.[0]?.text ||
-      'I could not generate a response for that prompt.';
+    const apiKey = (process.env.GEMINI_API_KEY || '').trim();
 
-    res.json({ reply, provider: model });
-  } catch {
+    if (apiKey) {
+      try {
+        const systemPrompt =
+          'Translate the chat message (including Romanized Assamese, Hinglish, Banglish, or slang like "oieeee hun na", "tumi kene asa") naturally into ' +
+          `${targetLang}. Return ONLY JSON: {"detectedLang":"Language","translated":"text"}`;
+
+        const raw = await callGemini(systemPrompt, text, { fast: true, maxOutputTokens: 120, timeoutMs: 7000 });
+        const cleaned = raw.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
+        const parsed = JSON.parse(cleaned);
+        if (parsed?.translated) {
+          return res.json({
+            translated: String(parsed.translated).trim(),
+            detectedLang: String(parsed.detectedLang || 'Auto'),
+            targetLang,
+            engine: 'XongjogAI'
+          });
+        }
+      } catch {
+        // Fall through to instant fallback translator if Gemini times out or fails
+      }
+    }
+
+    const fb = await fallbackTranslate(text, targetLang);
     res.json({
-      reply: offlineFallbackReply(req.body?.prompt || ''),
-      provider: 'fallback-network'
+      translated: fb.translated,
+      detectedLang: fb.detectedLang,
+      targetLang,
+      engine: 'Standard'
     });
+  } catch (err) {
+    res.status(500).json({ error: `Translation failed: ${err.message}` });
   }
 });
 
