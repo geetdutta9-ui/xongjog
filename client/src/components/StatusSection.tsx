@@ -60,7 +60,7 @@ const BG_THEMES: Record<string, string> = {
 };
 
 const PHOTO_MIN_VIEW_SECONDS = 30;
-const MAX_VIDEO_SECONDS = 300; // 5 minutes max video status
+const MAX_VIDEO_SECONDS = 300; // 5 minutes max video moment
 const MAX_MEDIA_BYTES = 45 * 1024 * 1024; // Up to 45 MB for videos up to 5 mins
 
 function formatClock(totalSec: number): string {
@@ -146,7 +146,7 @@ export default function StatusSection({
     }
   });
 
-  // Optimistic local stories so posting immediately shows up even if DB/network is slow
+  // Optimistic local moments so posting immediately shows up even if DB/network is slow
   const [optimisticStories, setOptimisticStories] = useState<ExtendedStatusItem[]>([]);
 
   const [step, setStep] = useState<ComposerStep>('closed');
@@ -166,7 +166,7 @@ export default function StatusSection({
   const [isRecording, setIsRecording] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
 
-  // Story Reel Viewer state (supports multiple stories per user + Pause/Resume + Skip)
+  // Moment Reel Viewer state (supports multiple moments per user + Pause/Resume + Skip)
   const [reelQueue, setReelQueue] = useState<ExtendedStatusItem[]>([]);
   const [reelIndex, setReelIndex] = useState<number>(0);
   const [isPaused, setIsPaused] = useState<boolean>(false);
@@ -194,7 +194,7 @@ export default function StatusSection({
     return Boolean(story.viewed_by_me) || localSeenIds.includes(Number(story.id));
   };
 
-  // Merge server statuses + optimistic stories without duplicates
+  // Merge server moments + optimistic moments without duplicates
   const combinedStatuses = useMemo(() => {
     const serverList = (statuses || []) as ExtendedStatusItem[];
     const seenIds = new Set(serverList.map((s) => Number(s.id)));
@@ -208,7 +208,7 @@ export default function StatusSection({
     setOptimisticStories((prev) => prev.filter((s) => !serverIds.has(Number(s.id))));
   }, [statuses]);
 
-  // Group all stories by user (like Instagram/WhatsApp single avatar per person)
+  // Group all moments by user (single avatar per person)
   const groupedUsers = useMemo<GroupedUserStories[]>(() => {
     const map = new Map<string, GroupedUserStories>();
 
@@ -235,13 +235,13 @@ export default function StatusSection({
 
     const list = Array.from(map.values());
     list.forEach((g) => {
-      // Order stories chronologically from oldest to newest so tapping skips through them naturally
+      // Order moments chronologically from oldest to newest so tapping skips through them naturally
       g.stories.sort(
         (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
       );
     });
 
-    // Keep current user's own stories pinned at the very top
+    // Keep current user's own moments pinned at the very top
     list.sort((a, b) => {
       if (a.username === currentUsername && b.username !== currentUsername) return -1;
       if (b.username === currentUsername && a.username !== currentUsername) return 1;
@@ -380,7 +380,7 @@ export default function StatusSection({
     return () => window.clearInterval(intervalId);
   }, [activeStory, isPaused, reelIndex, reelQueue.length]);
 
-  // Notify story owner if viewer triggers a screenshot shortcut on a protected story
+  // Notify moment owner if viewer triggers a screenshot shortcut on a protected moment
   useEffect(() => {
     if (!activeStory || !activeStory.block_screenshots) return;
     if (activeStory.username === currentUsername) return;
@@ -584,14 +584,14 @@ export default function StatusSection({
       return;
     }
     if (file.size > MAX_MEDIA_BYTES) {
-      setComposerError('Selected file exceeds 45 MB limit for status updates.');
+      setComposerError('Selected file exceeds 45 MB limit for moments.');
       return;
     }
 
     if (isVid) {
       const duration = await getVideoFileDuration(file);
       if (duration > MAX_VIDEO_SECONDS) {
-        setComposerError('Video status can be up to 5 minutes (05:00) maximum.');
+        setComposerError('Video moment can be up to 5 minutes (05:00) maximum.');
         return;
       }
     }
@@ -634,7 +634,7 @@ export default function StatusSection({
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(data.error || 'Failed to publish story.');
+        throw new Error(data.error || 'Failed to publish moment.');
       }
 
       if (data?.status) {
@@ -644,7 +644,7 @@ export default function StatusSection({
       await onRefresh();
     } catch (err: unknown) {
       setComposerError(
-        err instanceof Error ? err.message : 'Network error publishing story. Please try again.'
+        err instanceof Error ? err.message : 'Network error publishing moment. Please try again.'
       );
     } finally {
       setBusy(false);
@@ -658,7 +658,7 @@ export default function StatusSection({
     setReelQueue(group.stories);
     setStoryElapsedSec(0);
 
-    // Start at first unseen story for peers; start at 0 for own stories
+    // Start at first unseen moment for peers; start at 0 for own moments
     let startIdx = 0;
     if (group.username !== currentUsername) {
       const firstUnseen = group.stories.findIndex((s) => !isStorySeenByMe(s));
@@ -712,7 +712,7 @@ export default function StatusSection({
         className="hidden"
       />
 
-      {/* Add Status Launch Button */}
+      {/* Add Moment Launch Button */}
       <button
         type="button"
         onClick={() => {
@@ -721,14 +721,14 @@ export default function StatusSection({
         }}
         className={`w-full h-10 px-3 rounded-full text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition ${primaryPill}`}
       >
-        <Plus className="w-4 h-4" /> Add Status
+        <Plus className="w-4 h-4" /> Add Moment
       </button>
 
-      {/* YOUR OWN STATUS (Pinned on Top, Multiple Stories Combined) */}
+      {/* YOUR OWN MOMENTS (Pinned on Top, Multiple Moments Combined) */}
       {myGroup && myGroup.stories.length > 0 && (
         <div className="space-y-1.5">
           <div className={`px-2 text-[10px] uppercase tracking-wider font-semibold ${textMuted}`}>
-            My Status
+            My Moments
           </div>
           {(() => {
             const latest = myGroup.stories[myGroup.stories.length - 1];
@@ -779,7 +779,7 @@ export default function StatusSection({
                     <div className={`text-[11px] truncate ${textMuted}`}>
                       {latest.content ||
                         `${myGroup.stories.length} ${
-                          myGroup.stories.length === 1 ? 'story' : 'stories'
+                          myGroup.stories.length === 1 ? 'moment' : 'moments'
                         }`}
                     </div>
                   </div>
@@ -795,7 +795,7 @@ export default function StatusSection({
                       e.stopPropagation();
                       handleDeleteStory(latest.id);
                     }}
-                    title="Delete latest story"
+                    title="Delete latest moment"
                     className="p-1.5 rounded-full hover:bg-red-500/15 text-red-500 cursor-pointer"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
@@ -807,14 +807,14 @@ export default function StatusSection({
         </div>
       )}
 
-      {/* RECENT UPDATES (Unseen Only) */}
+      {/* RECENT MOMENTS (Unseen Only) */}
       <div className="space-y-1.5">
         <div className={`px-2 text-[10px] uppercase tracking-wider font-semibold ${textMuted}`}>
-          Recent Updates ({unseenPeerGroups.length})
+          Recent Moments ({unseenPeerGroups.length})
         </div>
         {unseenPeerGroups.length === 0 ? (
           <p className={`p-4 text-center text-xs ${textMuted}`}>
-            No new unseen updates.
+            No new moments yet.
           </p>
         ) : (
           unseenPeerGroups.map((grp) => {
@@ -863,7 +863,7 @@ export default function StatusSection({
                     <div className={`text-[11px] truncate ${textMuted}`}>
                       {latest.content ||
                         `${grp.stories.length} ${
-                          grp.stories.length === 1 ? 'update' : 'updates'
+                          grp.stories.length === 1 ? 'moment' : 'moments'
                         }`}
                     </div>
                   </div>
@@ -880,11 +880,11 @@ export default function StatusSection({
         )}
       </div>
 
-      {/* VIEWED UPDATES (Already Seen by You) */}
+      {/* VIEWED MOMENTS (Already Seen by You) */}
       {viewedPeerGroups.length > 0 && (
         <div className="space-y-1.5 pt-1">
           <div className={`px-2 text-[10px] uppercase tracking-wider font-semibold ${textMuted}`}>
-            Viewed Updates ({viewedPeerGroups.length})
+            Viewed Moments ({viewedPeerGroups.length})
           </div>
           {viewedPeerGroups.map((grp) => {
             const latest = grp.stories[grp.stories.length - 1];
@@ -925,7 +925,7 @@ export default function StatusSection({
                   <div className="min-w-0">
                     <div className="font-semibold text-xs truncate">{grp.displayName}</div>
                     <div className={`text-[11px] truncate ${textMuted}`}>
-                      Viewed • {latest.content || `${grp.stories.length} stories`}
+                      Viewed • {latest.content || `${grp.stories.length} moments`}
                     </div>
                   </div>
                 </div>
@@ -941,7 +941,7 @@ export default function StatusSection({
         </div>
       )}
 
-      {/* WHATSAPP+ ADD STATUS PICKER SHEET */}
+      {/* ADD MOMENT PICKER SHEET */}
       {step === 'picker' && (
         <div
           onClick={resetComposer}
@@ -959,7 +959,7 @@ export default function StatusSection({
               >
                 <X className="w-5 h-5" />
               </button>
-              <h3 className="font-bold text-base">Add status</h3>
+              <h3 className="font-bold text-base">Add Moment</h3>
               <div className="w-8" />
             </div>
 
@@ -1133,7 +1133,7 @@ export default function StatusSection({
         </div>
       )}
 
-      {/* VOICE STATUS RECORDER MODAL */}
+      {/* VOICE MOMENT RECORDER MODAL */}
       {step === 'voice' && (
         <div
           className={`fixed inset-0 z-50 bg-gradient-to-br ${BG_THEMES[bgTheme]} text-white flex flex-col`}
@@ -1149,7 +1149,7 @@ export default function StatusSection({
             >
               <ChevronLeft className="w-5 h-5" />
             </button>
-            <span className="text-sm font-bold">Voice Status</span>
+            <span className="text-sm font-bold">Voice Moment</span>
             <div className="flex items-center gap-1.5">
               {Object.keys(BG_THEMES).map((key) => (
                 <button
@@ -1183,7 +1183,7 @@ export default function StatusSection({
             <p className="text-xs opacity-85">
               {isRecording
                 ? 'Recording... tap Stop when done.'
-                : 'Tap the button below to record a voice status.'}
+                : 'Tap the button below to record a voice moment.'}
             </p>
             <button
               type="button"
@@ -1198,7 +1198,7 @@ export default function StatusSection({
         </div>
       )}
 
-      {/* TEXT CARD STATUS COMPOSER */}
+      {/* TEXT CARD MOMENT COMPOSER */}
       {step === 'text' && (
         <div
           className={`fixed inset-0 z-50 bg-gradient-to-br ${BG_THEMES[bgTheme]} text-white flex flex-col`}
@@ -1238,7 +1238,7 @@ export default function StatusSection({
               maxLength={280}
               value={content}
               onChange={(e) => setContent(e.target.value)}
-              placeholder="Type a status..."
+              placeholder="Share a moment..."
               autoFocus
               className="w-full max-w-md bg-transparent text-center text-2xl font-bold placeholder-white/60 focus:outline-none resize-none"
             />
@@ -1296,7 +1296,7 @@ export default function StatusSection({
                 onClick={() => handlePostStatus()}
                 className="px-8 py-3 rounded-full bg-white text-[#065F46] font-bold text-sm flex items-center gap-2 cursor-pointer disabled:opacity-50 shadow-xl"
               >
-                <Send className="w-4 h-4" /> {busy ? 'Posting...' : 'Publish Status'}
+                <Send className="w-4 h-4" /> {busy ? 'Posting...' : 'Publish Moment'}
               </button>
             </div>
           </div>
@@ -1354,7 +1354,7 @@ export default function StatusSection({
                 className={`w-full max-w-sm p-8 rounded-3xl bg-gradient-to-br ${BG_THEMES[bgTheme]} flex flex-col items-center gap-4 shadow-2xl`}
               >
                 <Volume2 className="w-14 h-14 text-white" />
-                <span className="text-sm font-bold">Voice Status Ready</span>
+                <span className="text-sm font-bold">Voice Moment Ready</span>
                 <audio src={mediaData} controls className="w-full" />
               </div>
             )}
@@ -1425,7 +1425,7 @@ export default function StatusSection({
         </form>
       )}
 
-      {/* FULLSCREEN STORY REEL VIEWER (Segmented Bars + Pause/Resume + Skip + Min 30s Photo / Up to 5m Video) */}
+      {/* FULLSCREEN MOMENT REEL VIEWER (Segmented Bars + Pause/Resume + Skip + Min 30s Photo / Up to 5m Video) */}
       {activeStory && (
         <div
           onClick={() => {
@@ -1440,7 +1440,7 @@ export default function StatusSection({
               BG_THEMES[activeStory.bg_theme || 'emerald'] || BG_THEMES.emerald
             } text-white flex flex-col max-h-[90dvh]`}
           >
-            {/* Segmented Story Progress Bars */}
+            {/* Segmented Moment Progress Bars */}
             <div className="px-3 pt-2.5 pb-1 bg-black/25 flex items-center gap-1">
               {reelQueue.map((st, idx) => {
                 const pct =
@@ -1489,7 +1489,7 @@ export default function StatusSection({
                   type="button"
                   onClick={goPrevStory}
                   disabled={reelIndex === 0}
-                  title="Previous story"
+                  title="Previous moment"
                   className="p-1.5 rounded-full bg-black/30 hover:bg-black/50 disabled:opacity-35 cursor-pointer"
                 >
                   <ChevronLeft className="w-4 h-4" />
@@ -1497,7 +1497,7 @@ export default function StatusSection({
                 <button
                   type="button"
                   onClick={() => setIsPaused((p) => !p)}
-                  title={isPaused ? 'Resume story' : 'Pause story'}
+                  title={isPaused ? 'Resume moment' : 'Pause moment'}
                   className="p-1.5 rounded-full bg-black/30 hover:bg-black/50 cursor-pointer"
                 >
                   {isPaused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
@@ -1505,7 +1505,7 @@ export default function StatusSection({
                 <button
                   type="button"
                   onClick={goNextStory}
-                  title="Skip to next story"
+                  title="Skip to next moment"
                   className="p-1.5 rounded-full bg-black/30 hover:bg-black/50 cursor-pointer"
                 >
                   <ChevronRight className="w-4 h-4" />
@@ -1529,7 +1529,7 @@ export default function StatusSection({
               {detectMediaKind(activeStory) === 'image' && activeStory.media_data && (
                 <img
                   src={activeStory.media_data}
-                  alt="Story"
+                  alt="Moment"
                   className="max-h-80 rounded-2xl object-contain shadow-lg"
                 />
               )}
@@ -1568,7 +1568,7 @@ export default function StatusSection({
               <div className="flex items-center justify-between text-[11px]">
                 <span className="flex items-center gap-1.5 opacity-85">
                   <Shield className="w-3.5 h-3.5" />
-                  {activeStory.block_screenshots ? 'Screenshot Protected' : 'Xongjog Story'}
+                  {activeStory.block_screenshots ? 'Screenshot Protected' : 'Xongjog Moment'}
                   {isPaused && <span className="font-bold">• Paused</span>}
                 </span>
                 {activeStory.username === currentUsername && (

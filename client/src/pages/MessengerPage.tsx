@@ -2923,7 +2923,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                   },
                   { id: 'rooms', label: 'Rooms', icon: Hash, badge: 0 },
                   { id: 'calls', label: 'Calls', icon: PhoneCall, badge: liveConferences.length },
-                  { id: 'statuses', label: 'Status', icon: CircleDot, badge: unseenStatusCount },
+                  { id: 'statuses', label: 'Moments', icon: CircleDot, badge: unseenStatusCount },
                   { id: 'ai', label: 'AI', icon: Sparkles, badge: 0 }
                 ] as const
               ).map(({ id, label, icon: Icon, badge }) => (
@@ -2940,7 +2940,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                   {badge > 0 &&
                     (id === 'statuses' ? (
                       <span
-                        aria-label="New status update"
+                        aria-label="New moment update"
                         className={`absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-[#0B996E] ring-2 ${
                           isDark ? 'ring-[#151919]' : 'ring-white'
                         }`}
@@ -3080,7 +3080,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
 
             <div className={`px-5 py-4 border-t space-y-1.5 ${borderClass}`}>
               <div className={`text-[11px] uppercase tracking-wider font-semibold ${textMuted}`}>
-                Bio / Status Line
+                Bio / Tagline
               </div>
               {editingAbout ? (
                 <div className="flex items-center gap-2 border-b border-[#0B996E] pb-1">
@@ -5266,7 +5266,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                       className={`mt-3 w-full px-3 py-2 rounded-xl border text-xs ${subSurface} ${textPrimary}`}
                     >
                       <div className={`text-[10px] uppercase font-semibold mb-0.5 ${textMuted}`}>
-                        Bio / Status Line
+                        Bio / Tagline:
                       </div>
                       {selectedContact.bio}
                     </div>
@@ -5971,7 +5971,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                     },
                     {
                       id: 'statuses',
-                      label: 'Status',
+                      label: 'Moments',
                       meta: unseenStatusCount > 0 ? 'New updates' : 'Up to date',
                       icon: CircleDot,
                       accent: 'text-[#0B996E]'

@@ -72,14 +72,14 @@ function RemoteTile({
   );
 
   return (
-    <div className="relative rounded-2xl overflow-hidden bg-[#0f1626] border border-slate-800 flex items-center justify-center min-h-[200px] sm:min-h-[240px]">
+    <div className="relative rounded-2xl overflow-hidden bg-[#0f1626] border border-slate-800 flex items-center justify-center aspect-[3/4] sm:aspect-video w-full">
       <audio ref={audioRef} autoPlay playsInline />
       {hasVideo ? (
         <video
           ref={videoRef}
           autoPlay
           playsInline
-          className="w-full h-full object-contain bg-black"
+          className="w-full h-full object-cover bg-black"
         />
       ) : (
         <div className="flex flex-col items-center justify-center p-6 text-center">
@@ -247,12 +247,15 @@ export default function ConferenceModal({
         return null;
       }
       if (isVideoMode) {
+        const isPortrait =
+          typeof window !== 'undefined' && window.innerHeight > window.innerWidth;
+
         try {
           return await navigator.mediaDevices.getUserMedia({
             audio: true,
             video: {
-              width: { ideal: 640 },
-              height: { ideal: 480 },
+              width: { ideal: isPortrait ? 480 : 640 },
+              height: { ideal: isPortrait ? 640 : 480 },
               frameRate: { ideal: 24 },
               facingMode: 'user'
             }
@@ -504,7 +507,7 @@ export default function ConferenceModal({
   const showLocalVideo = Boolean(isVideoMode && camOn && hasLocalVideoTrack);
   const gridCols =
     totalCount <= 1
-      ? 'grid-cols-1 max-w-xl mx-auto'
+      ? 'grid-cols-1 max-w-sm sm:max-w-xl mx-auto'
       : totalCount === 2
       ? 'grid-cols-1 sm:grid-cols-2'
       : totalCount <= 4
@@ -584,15 +587,15 @@ export default function ConferenceModal({
           </div>
         )}
 
-        <div className={`grid gap-3 w-full h-full ${gridCols}`}>
-          <div className="relative rounded-2xl overflow-hidden bg-[#0f1626] border border-emerald-500/40 flex items-center justify-center min-h-[200px] sm:min-h-[240px]">
+        <div className={`grid gap-3 w-full items-center ${gridCols}`}>
+          <div className="relative rounded-2xl overflow-hidden bg-[#0f1626] border border-emerald-500/40 flex items-center justify-center aspect-[3/4] sm:aspect-video w-full">
             {showLocalVideo ? (
               <video
                 ref={localVideoRef}
                 autoPlay
                 muted
                 playsInline
-                className="w-full h-full object-contain bg-black scale-x-[-1]"
+                className="w-full h-full object-cover bg-black scale-x-[-1]"
               />
             ) : (
               <div className="flex flex-col items-center justify-center p-6 text-center">
