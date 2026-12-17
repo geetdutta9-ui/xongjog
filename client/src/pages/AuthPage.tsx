@@ -417,24 +417,29 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
 
   return (
     <div
-      className={`min-h-[100dvh] w-full flex flex-col justify-between px-3 py-3 sm:px-8 sm:py-7 pb-20 sm:pb-7 transition-colors duration-300 ${
+      className={`min-h-screen w-full overflow-x-clip overflow-y-auto touch-pan-y flex flex-col justify-between px-3 py-4 sm:px-8 sm:py-6 pb-24 sm:pb-12 transition-colors duration-300 ${
         isDark ? 'bg-[#0E1111] text-zinc-100' : 'bg-[#F7F7F3] text-[#1B1B1B]'
       }`}
     >
       <style>{`
+        html, body {
+          overflow-x: clip;
+          overflow-y: auto;
+          -webkit-overflow-scrolling: touch;
+        }
         @keyframes cwSlideFromLeft {
-          0% { opacity: 0; transform: translateX(-14px); }
+          0% { opacity: 0; transform: translateX(-12px); }
           100% { opacity: 1; transform: translateX(0); }
         }
         @keyframes cwSlideFromRight {
-          0% { opacity: 0; transform: translateX(14px); }
+          0% { opacity: 0; transform: translateX(12px); }
           100% { opacity: 1; transform: translateX(0); }
         }
-        .cw-anim-left { animation: cwSlideFromLeft 240ms cubic-bezier(0.22, 1, 0.36, 1) both; }
-        .cw-anim-right { animation: cwSlideFromRight 240ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+        .cw-anim-left { animation: cwSlideFromLeft 220ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+        .cw-anim-right { animation: cwSlideFromRight 220ms cubic-bezier(0.22, 1, 0.36, 1) both; }
       `}</style>
 
-      <header className="w-full max-w-5xl mx-auto flex items-center justify-between gap-2">
+      <header className="w-full max-w-5xl mx-auto flex items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2 min-w-0">
           <XongjogLogo />
           <div className="leading-tight min-w-0">
@@ -496,9 +501,9 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
         </div>
       </header>
 
-      <main className="w-full max-w-[440px] mx-auto my-3 sm:my-6">
+      <main className="w-full max-w-[440px] mx-auto my-4 sm:my-6 shrink-0">
         <div
-          className={`w-full rounded-3xl border p-4 sm:p-8 transition-colors ${
+          className={`w-full rounded-3xl border p-4 sm:p-7 transition-colors ${
             isDark
               ? 'bg-[#151919] border-[#252B2B] shadow-2xl shadow-black/40'
               : 'bg-white border-[#E7E7E1] shadow-[0_8px_30px_rgba(27,27,27,0.05)]'
@@ -506,7 +511,7 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
         >
           {view !== 'forgot' && (
             <div
-              className={`relative grid grid-cols-2 p-1 rounded-full border mb-4 sm:mb-6 ${
+              className={`relative grid grid-cols-2 p-1 rounded-full border mb-4 sm:mb-5 ${
                 isDark ? 'bg-[#0E1111] border-[#252B2B]' : 'bg-[#F5F5F0] border-[#E7E7E1]'
               }`}
             >
@@ -554,7 +559,7 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
             </div>
           )}
 
-          <div className="overflow-hidden">
+          <div>
             {view === 'login' ? (
               <form key="login-form" onSubmit={handleLogin} className="space-y-3.5 cw-anim-left">
                 <div className="text-center mb-2">
@@ -1080,9 +1085,9 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
       </main>
 
       <footer
-        className={`w-full text-center text-[11px] font-medium flex items-center justify-center gap-1.5 ${mutedClass}`}
+        className={`w-full text-center text-[11px] font-medium flex items-center justify-center gap-1.5 pb-4 shrink-0 ${mutedClass}`}
       >
-        <ShieldCheck className="w-3.5 h-3.5 text-[#0B996E]" />
+        <ShieldCheck className="w-3.5 h-3.5 text-[#0B996E] shrink-0" />
         <span>End-to-end encrypted with RSA-2048 &amp; AES-256-GCM</span>
       </footer>
     </div>

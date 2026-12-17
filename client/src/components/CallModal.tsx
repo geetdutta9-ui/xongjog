@@ -72,8 +72,14 @@ const QUICK_PHRASES = [
   'Can you repeat that?'
 ];
 
-const NO_ANSWER_TIMEOUT_MS = 30_000; // 30s if online and not picked up
-const OFFLINE_TIMEOUT_MS = 10_000; // 10s if user is offline
+const NO_ANSWER_TIMEOUT_MS = 30_000;
+const OFFLINE_TIMEOUT_MS = 10_000;
+
+function formatDuration(totalSec: number): string {
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
 
 function startCallTone(mode: 'incoming' | 'outgoing'): () => void {
   let ctx: AudioContext | null = null;
@@ -133,7 +139,7 @@ function startCallTone(mode: 'incoming' | 'outgoing'): () => void {
         osc2.stop(now + 0.8);
       }
     } catch {
-      // Ignore browser autoplay block
+      // Ignore autoplay restriction
     }
   };
 
@@ -173,6 +179,8 @@ export default function CallModal({
   const subtitleTimerRef = useRef<number | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const callTimeoutRef = useRef<number | null>(null);
+  const hasStartedOutgoingRef = useRef(false);
+  const isPeerOfflineRef = useRef(false);
 
   const isVideoMode = callType === 'video';
   const targetPeerId = (peer.username || peer.id).trim().toLowerCase();
@@ -181,6 +189,7 @@ export default function CallModal({
     direction === 'incoming' ? 'ringing' : 'connecting'
   );
   const [peerOffline, setPeerOffline] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
   const [micOn, setMicOn] = useState(true);
   const [camOn, setCamOn] = useState(isVideoMode);
   const [hasRemoteVideo, setHasRemoteVideo] = useState(false);
@@ -197,6 +206,18 @@ export default function CallModal({
       callTimeoutRef.current = null;
     }
   }, []);
+
+  // Active call duration timer once connected (voice & video)
+  useEffect(() => {
+    if (callState !== 'connected') {
+      setElapsedSec(0);
+      return undefined;
+    }
+    const id = window.setInterval(() => {
+      setElapsedSec((prev) => prev + 1);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [callState]);
 
   useEffect(() => {
     if (callState === 'ringing' && direction === 'incoming') {
@@ -290,7 +311,6 @@ export default function CallModal({
     onClose();
   }, [cleanupAll, clearCallTimer, onClose, socket, targetPeerId]);
 
-  // Arm 30s unanswered timer for outgoing calls; switch to 10s if peer is offline
   const armOutgoingTimer = useCallback(
     (durationMs: number) => {
       clearCallTimer();
@@ -323,7 +343,6 @@ export default function CallModal({
     async (acceptIncoming = false) => {
       try {
         setError('');
-        setPeerOffline(false);
         setCallState('connecting');
 
         const stream = await navigator.mediaDevices.getUserMedia({
@@ -364,8 +383,9 @@ export default function CallModal({
             }
           }
           clearCallTimer();
-          setError('');
+          isPeerOfflineRef.current = false;
           setPeerOffline(false);
+          setError('');
           setCallState('connected');
         };
 
@@ -385,8 +405,9 @@ export default function CallModal({
               window.clearTimeout(reconnectTimerRef.current);
               reconnectTimerRef.current = null;
             }
-            setError('');
+            isPeerOfflineRef.current = false;
             setPeerOffline(false);
+            setError('');
             setCallState('connected');
           } else if (pc.connectionState === 'disconnected') {
             setError('Reconnecting...');
@@ -433,7 +454,11 @@ export default function CallModal({
             callType,
             offer
           });
-          armOutgoingTimer(NO_ANSWER_TIMEOUT_MS);
+          if (!callTimeoutRef.current) {
+            armOutgoingTimer(
+              isPeerOfflineRef.current ? OFFLINE_TIMEOUT_MS : NO_ANSWER_TIMEOUT_MS
+            );
+          }
         }
       } catch (err: unknown) {
         setError(err instanceof Error ? err.message : 'Unable to access camera or microphone.');
@@ -467,12 +492,9 @@ export default function CallModal({
   }, [isVideoMode, callState, minimized, hasRemoteVideo]);
 
   useEffect(() => {
-    if (direction === 'outgoing') {
-      startPeerConnection(false);
-    }
-
     const onAnswer = async ({ answer }: { answer: RTCSessionDescriptionInit }) => {
       clearCallTimer();
+      isPeerOfflineRef.current = false;
       setPeerOffline(false);
       const pc = pcRef.current;
       if (!pc) return;
@@ -487,6 +509,7 @@ export default function CallModal({
     const onPeerOffline = ({ to }: { to?: string }) => {
       const cleanTo = String(to || '').toLowerCase();
       if (cleanTo && cleanTo !== targetPeerId) return;
+      isPeerOfflineRef.current = true;
       setPeerOffline(true);
       if (direction === 'outgoing') {
         armOutgoingTimer(OFFLINE_TIMEOUT_MS);
@@ -524,13 +547,17 @@ export default function CallModal({
     socket.on('call:caption', onRemoteCaption);
     socket.on('call:end', onRemoteEnd);
 
+    if (direction === 'outgoing' && !hasStartedOutgoingRef.current) {
+      hasStartedOutgoingRef.current = true;
+      startPeerConnection(false);
+    }
+
     return () => {
       socket.off('call:answer', onAnswer);
       socket.off('call:peer_offline', onPeerOffline);
       socket.off('call:ice-candidate', onIceCandidate);
       socket.off('call:caption', onRemoteCaption);
       socket.off('call:end', onRemoteEnd);
-      cleanupAll();
     };
   }, [
     armOutgoingTimer,
@@ -545,6 +572,12 @@ export default function CallModal({
     startPeerConnection,
     targetPeerId
   ]);
+
+  useEffect(() => {
+    return () => {
+      cleanupAll();
+    };
+  }, [cleanupAll]);
 
   const toggleMic = () => {
     const track = localStreamRef.current?.getAudioTracks()[0];
@@ -566,11 +599,14 @@ export default function CallModal({
   };
 
   const peerInitial = (peer.displayName || peer.username).charAt(0).toUpperCase();
-  const statusLabel = peerOffline
-    ? 'User is offline'
-    : callState === 'connecting' && direction === 'outgoing'
-    ? 'Ringing...'
-    : callState;
+  const statusLabel =
+    callState === 'connected'
+      ? formatDuration(elapsedSec)
+      : peerOffline
+      ? 'User is offline'
+      : callState === 'connecting' && direction === 'outgoing'
+      ? 'Ringing...'
+      : callState;
 
   if (minimized && callState !== 'ringing') {
     return (
@@ -607,7 +643,7 @@ export default function CallModal({
               <div className="w-12 h-12 rounded-full bg-emerald-600 flex items-center justify-center text-lg font-bold mb-1">
                 {peerInitial}
               </div>
-              <span className="text-[11px] text-emerald-300 font-medium capitalize">
+              <span className="text-[11px] font-mono text-emerald-300 font-medium">
                 {statusLabel}
               </span>
             </div>
@@ -685,7 +721,17 @@ export default function CallModal({
               <span>•</span>
               <span>{isVideoMode ? 'Video' : 'Voice'}</span>
               <span>•</span>
-              <span className={peerOffline ? 'text-amber-400' : 'capitalize'}>{statusLabel}</span>
+              <span
+                className={
+                  callState === 'connected'
+                    ? 'text-emerald-300 font-semibold'
+                    : peerOffline
+                    ? 'text-amber-400 font-semibold'
+                    : 'capitalize'
+                }
+              >
+                {statusLabel}
+              </span>
             </div>
           </div>
         </div>
@@ -705,8 +751,8 @@ export default function CallModal({
 
       <div className="relative flex-1 bg-black flex items-center justify-center overflow-hidden">
         {peerOffline && callState !== 'connected' && (
-          <div className="absolute top-4 left-1/2 -translate-x-1/2 z-20 px-4 py-2 rounded-full bg-amber-950/95 border border-amber-500/60 text-amber-200 text-xs font-semibold shadow-lg">
-            User is offline — ending in 10s
+          <div className="absolute top-4 left-1/2 -translate-x-1/2 z-20 px-4 py-2 rounded-full bg-amber-950 border border-amber-500/60 text-amber-200 text-xs font-semibold shadow-lg">
+            User is offline
           </div>
         )}
 
@@ -756,7 +802,7 @@ export default function CallModal({
                 <div className="text-base font-semibold">
                   {peer.displayName || peer.username}
                 </div>
-                <div className="text-xs text-slate-400 mt-1">{statusLabel}...</div>
+                <div className="text-xs font-mono text-slate-400 mt-1">{statusLabel}</div>
               </div>
             )}
 
