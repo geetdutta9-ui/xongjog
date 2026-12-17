@@ -176,6 +176,7 @@ interface LiveConferenceSummary {
 
 interface GroupVoiceSessionState {
   groupId: number;
+  callType?: 'audio' | 'video';
   count: number;
   participants: { username: string; displayName: string }[];
 }
@@ -465,7 +466,8 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
 
   const [selectedContact, setSelectedContact] = useState<RichContact | null>(null);
   const [selectedGroup, setSelectedGroup] = useState<GroupInfo | null>(null);
-  const [groupVoiceState, setGroupVoiceState] = useState<GroupVoiceSessionState | null>(null);
+  const [groupVoiceById, setGroupVoiceById] = useState<Record<number, GroupVoiceSessionState>>({});
+  const groupVoiceState = selectedGroup ? groupVoiceById[selectedGroup.id] || null : null;
   const [showContactInfo, setShowContactInfo] = useState(false);
   const [showGroupInfo, setShowGroupInfo] = useState(false);
   const [groupInfoTab, setGroupInfoTab] = useState<GroupInfoTab>('members');
@@ -482,7 +484,29 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
   >({});
   const [replyTo, setReplyTo] = useState<ReplyTargetInfo | null>(null);
   const [forwardMsg, setForwardMsg] = useState<DecryptedMessage | null>(null);
-  const [pinnedPacketIds, setPinnedPacketIds] = useState<string[]>([]);
+  const [pinnedPacketIds, setPinnedPacketIds] = useState<string[]>(() => {
+  try {
+    const raw = localStorage.getItem(`cw_pinned_${user.username}`);
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
+  }
+});
+  const [activePinIndex, setActivePinIndex] = useState<number>(0);
+  const [highlightedPacketId, setHighlightedPacketId] = useState<string | null>(null);
+  const scrollToMessage = useCallback((packetId: string) => {
+  const el = document.getElementById(`msg-${packetId}`);
+  if (el) {
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setHighlightedPacketId(packetId);
+    window.setTimeout(() => {
+      setHighlightedPacketId((curr) => (curr === packetId ? null : curr));
+    }, 1800);
+  } else {
+    setInfoToast('Pinned message is outside the current loaded view.');
+  }
+}, []);
+
   const [starredPacketIds, setStarredPacketIds] = useState<string[]>(() => {
     try {
       const raw = localStorage.getItem(`cw_starred_${user.username}`);
@@ -856,12 +880,21 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     setContextMenu(null);
   };
 
-  const togglePinMessage = (packetId: string) => {
-    setPinnedPacketIds((prev) =>
-      prev.includes(packetId) ? prev.filter((id) => id !== packetId) : [packetId, ...prev]
-    );
-    setContextMenu(null);
-  };
+ const togglePinMessage = (packetId: string) => {
+  setPinnedPacketIds((prev) => {
+    const next = prev.includes(packetId)
+      ? prev.filter((id) => id !== packetId)
+      : [packetId, ...prev];
+    try {
+      localStorage.setItem(`cw_pinned_${user.username}`, JSON.stringify(next));
+    } catch {
+      // Ignore
+    }
+    return next;
+  });
+  setActivePinIndex(0);
+  setContextMenu(null);
+};
 
   const askAiAboutMessage = (msg: DecryptedMessage) => {
     const parsed = parseQuotedEnvelope(msg.text);
@@ -1541,11 +1574,8 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     });
 
     socket.on('group:voice_state', (state: GroupVoiceSessionState) => {
-      setGroupVoiceState((prev) => {
-        if (selectedGroup && state.groupId === selectedGroup.id) return state;
-        return prev && prev.groupId === state.groupId ? state : prev;
-      });
-    });
+  setGroupVoiceById((prev) => ({ ...prev, [state.groupId]: state }));
+});
 
     socket.on('statuses_updated', () => {
       loadStatusesOnly();
@@ -1815,8 +1845,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     onLogout,
     loadDirectory,
     loadStatusesOnly,
-    profileStorageKey,
-    selectedGroup
+    profileStorageKey
   ]);
 
   useEffect(() => {
@@ -2175,7 +2204,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
 
   useEffect(() => {
     if (!selectedGroup) {
-      setGroupVoiceState(null);
       return;
     }
     let cancelled = false;
@@ -2907,7 +2935,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     setChatSearchTerm('');
     setContextMenu(null);
     setReplyTo(null);
-    setPinnedPacketIds([]);
+    setActivePinIndex(0);
     exitSelectionMode();
     setTab('chats');
     setSearchQuery('');
@@ -2935,7 +2963,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     setChatSearchTerm('');
     setContextMenu(null);
     setReplyTo(null);
-    setPinnedPacketIds([]);
+    setActivePinIndex(0);
     exitSelectionMode();
     setEditingGroupMeta(false);
     setTab('groups');
@@ -3027,10 +3055,17 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     ? 'bg-[#1D2433] hover:bg-[#273147] text-indigo-300'
     : 'bg-[#EEF2FF] hover:bg-[#E0E7FF] text-[#3730A3]';
 
-  const activePinnedMsg = useMemo(
-    () => messages.find((m) => pinnedPacketIds.includes(m.packetId)) || null,
-    [messages, pinnedPacketIds]
-  );
+  const pinnedMessages = useMemo(
+  () =>
+    pinnedPacketIds
+      .map((id) => messages.find((m) => m.packetId === id))
+      .filter((m): m is DecryptedMessage => Boolean(m)),
+  [messages, pinnedPacketIds]
+);
+
+const safePinIndex =
+  pinnedMessages.length > 0 ? activePinIndex % pinnedMessages.length : 0;
+const activePinnedMsg = pinnedMessages[safePinIndex] || null;
 
   const unseenStatusCount = useMemo(() => {
     let localSeen: number[] = [];
@@ -3777,6 +3812,12 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                                     <span className={`font-semibold text-sm truncate ${textPrimary}`}>
                                       {g.name}
                                     </span>
+                                     
+                                     {(groupVoiceById[g.id]?.count || 0) > 0 && (
+                                      <span className="px-2 py-0.5 rounded-full bg-[#0B996E] text-white text-[10px] font-bold animate-pulse shrink-0">
+                                       {groupVoiceById[g.id]?.callType === 'video' ? 'Video Live' : 'Voice Live'}
+                                       </span>
+                                       )}
                                     {pendingCount > 0 && (
                                       <span className="px-2 py-0.5 rounded-full bg-[#EFECE1] text-[#524B38] text-[10px] font-bold shrink-0">
                                         {pendingCount} pending
@@ -4622,6 +4663,37 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                 </div>
               </header>
 
+              {activeRoomMeta && activeRoomMeta.callCount > 0 && (
+  <div className="px-4 py-2 bg-[#0B996E]/15 border-b border-[#0B996E]/30 flex items-center justify-between gap-3">
+    <div className="flex items-center gap-2 min-w-0 text-xs">
+      {activeRoomMeta.callType === 'video' ? (
+        <Video className="w-4 h-4 text-[#0B996E] animate-pulse shrink-0" />
+      ) : (
+        <AudioLines className="w-4 h-4 text-[#0B996E] animate-pulse shrink-0" />
+      )}
+      <span className="font-semibold text-[#0B996E] truncate">
+        {activeRoomMeta.callType === 'video' ? 'Video lounge' : 'Voice lounge'} active (
+        {activeRoomMeta.callCount} in call)
+      </span>
+    </div>
+    <button
+      type="button"
+      onClick={() =>
+        openConference({
+          confId: `room:${selectedRoomId}`,
+          title: `#${selectedRoomId} ${
+            activeRoomMeta.callType === 'video' ? 'Video' : 'Voice'
+          } Lounge`,
+          callType: activeRoomMeta.callType === 'video' ? 'video' : 'audio'
+        })
+      }
+      className="px-3.5 py-1 rounded-full bg-[#0B996E] hover:bg-[#087F5B] text-white text-xs font-bold cursor-pointer shrink-0"
+    >
+      Join
+    </button>
+  </div>
+)}
+
               <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-2.5" style={canvasStyle}>
                 {roomMessages.length === 0 ? (
                   <div className={`text-center py-12 text-xs ${textMuted}`}>
@@ -5024,7 +5096,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                           type="button"
                           onClick={() =>
                             openConference({
-                              confId: `group:${selectedGroup.id}`,
+                              confId: `group-video:${selectedGroup.id}`,
                               title: `${selectedGroup.name} — Video`,
                               callType: 'video'
                             })
@@ -5058,26 +5130,37 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                 </div>
               </header>
 
-              {activePinnedMsg && (
-                <div
-                  className={`px-4 py-2 border-b flex items-center justify-between gap-2 text-xs ${subSurface} ${borderClass}`}
-                >
-                  <div className="flex items-center gap-2 min-w-0">
-                    <Pin className="w-3.5 h-3.5 text-[#0B996E] shrink-0" />
-                    <span className="font-semibold text-[#0B996E] shrink-0">Pinned:</span>
-                    <span className="truncate">
-                      {parseQuotedEnvelope(activePinnedMsg.text).body}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => togglePinMessage(activePinnedMsg.packetId)}
-                    className="text-[11px] opacity-70 hover:opacity-100 cursor-pointer shrink-0"
-                  >
-                    Unpin
-                  </button>
-                </div>
-              )}
+             {activePinnedMsg && (
+             <div
+              onClick={() => {
+              scrollToMessage(activePinnedMsg.packetId);
+               if (pinnedMessages.length > 1) {
+               setActivePinIndex((prev) => (prev + 1) % pinnedMessages.length);
+              }
+              }}
+              className={`px-4 py-2 border-b flex items-center justify-between gap-2 text-xs cursor-pointer hover:opacity-90 transition ${subSurface} ${borderClass}`}
+              >
+           <div className="flex items-center gap-2 min-w-0">
+             <Pin className="w-3.5 h-3.5 text-[#0B996E] shrink-0" />
+              <span className="font-semibold text-[#0B996E] shrink-0">
+              Pinned{pinnedMessages.length > 1 ? ` (${safePinIndex + 1}/${pinnedMessages.length})` : ''}:
+             </span>
+               <span className="truncate">
+                {formatMessagePreview(activePinnedMsg)}
+             </span>
+             </div>
+           <button
+        type="button"
+        onClick={(e) => {
+        e.stopPropagation();
+        togglePinMessage(activePinnedMsg.packetId);
+        }}
+      className="text-[11px] opacity-70 hover:opacity-100 cursor-pointer shrink-0"
+       >
+        Unpin
+      </button>
+     </div>
+    )}
 
               {selectedGroup &&
                 groupVoiceState &&
@@ -5087,20 +5170,26 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                     <div className="flex items-center gap-2 min-w-0 text-xs">
                       <AudioLines className="w-4 h-4 text-[#0B996E] animate-pulse shrink-0" />
                       <span className="font-semibold text-[#0B996E] truncate">
-                        Voice chat active ({groupVoiceState.count} in call):{' '}
-                        {groupVoiceState.participants.map((p) => p.displayName).join(', ')}
+                       {groupVoiceState.callType === 'video' ? 'Video call' : 'Voice chat'} active (
+                       {groupVoiceState.count} in call):{' '}
+                       {groupVoiceState.participants.map((p) => p.displayName).join(', ')}
                       </span>
                     </div>
                     <button
                       type="button"
-                      onClick={() =>
-                        openConference({
-                          confId: `group-audio:${selectedGroup.id}`,
-                          title: `${selectedGroup.name} — Voice Chat`,
-                          callType: 'audio',
-                          unlimited: true
-                        })
-                      }
+                     onClick={() =>
+                         openConference({
+                         confId:
+                         groupVoiceState.callType === 'video'
+                         ? `group-video:${selectedGroup.id}`
+                         : `group-audio:${selectedGroup.id}`,
+                         title: `${selectedGroup.name} — ${
+                         groupVoiceState.callType === 'video' ? 'Video' : 'Voice Chat'
+                         }`,
+    callType: groupVoiceState.callType === 'video' ? 'video' : 'audio',
+    unlimited: true
+  })
+}
                       className="px-3.5 py-1 rounded-full bg-[#0B996E] hover:bg-[#087F5B] text-white text-xs font-bold cursor-pointer shrink-0"
                     >
                       Join
@@ -5170,21 +5259,24 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                   return (
                     <div
                       key={msg.packetId || msg.id}
+                      id={`msg-${msg.packetId}`}
                       onContextMenu={(e) => openMessageContextMenu(e, msg)}
                       onClick={() => {
                         if (selectionMode) togglePacketSelection(msg.packetId);
                       }}
                       className={`group flex items-center gap-3 px-2 py-1 rounded-xl transition ${
-                        selectionMode ? 'cursor-pointer' : ''
-                      } ${
-                        isSelected
-                          ? isDark
-                            ? 'bg-[#0B996E]/20'
-                            : 'bg-[#DCFCE7]/70'
-                          : selectionMode
-                          ? 'hover:bg-[#0B996E]/10'
-                          : ''
-                      }`}
+                      selectionMode ? 'cursor-pointer' : ''
+                       } ${
+                     highlightedPacketId === msg.packetId
+                     ? 'ring-2 ring-[#0B996E] bg-[#0B996E]/20'
+                    : isSelected
+                     ? isDark
+                   ? 'bg-[#0B996E]/20'
+                   : 'bg-[#DCFCE7]/70'
+                   : selectionMode
+                    ? 'hover:bg-[#0B996E]/10'
+                  : ''
+                    }`}
                     >
                       {selectionMode && (
                         <button
