@@ -2,7 +2,7 @@
  * FILE: server/sockets/hub.js
  * PURPOSE: Real-Time WebSocket Hub — E2EE Direct & Group Messaging,
  *          Real-Time Emoji Reactions, 1-on-1 WebRTC Calling + Offline Push Alerts,
- *          Persistent Screenshot Security Notifications, Unlimited Group Voice Chat,
+ *          Persistent Screenshot Security Notifications, Unlimited Group Voice & Video Calls,
  *          6-Person Mesh Video Conferences, Public & Private Passkey Rooms, and Admin MITM Sniffer.
  */
 
@@ -32,6 +32,14 @@ function attachSocketHub(io, app) {
   function isRoomAdmin(room, username, role) {
     if (!room) return false;
     return role === 'admin' || room.createdBy === String(username || '').toLowerCase();
+  }
+
+  function extractGroupIdFromConf(confId) {
+    const id = String(confId || '').toLowerCase();
+    if (id.startsWith('group-audio:')) return Number(id.slice('group-audio:'.length)) || null;
+    if (id.startsWith('group-video:')) return Number(id.slice('group-video:'.length)) || null;
+    if (id.startsWith('group:')) return Number(id.slice('group:'.length)) || null;
+    return null;
   }
 
   function serializeRoomSummary(r, viewerUsername, viewerRole) {
@@ -92,12 +100,9 @@ function attachSocketHub(io, app) {
   function getActiveConferencesPayload() {
     const list = [];
     for (const [confId, entry] of confRooms.entries()) {
-      if (confId.startsWith('room:')) {
-        const roomId = confId.slice(5);
-        const room = liveRooms.get(roomId);
-        if (room && room.isPrivate) continue;
-      }
-      if (confId.startsWith('group-audio:') || confId.startsWith('group-video:')) continue;
+      // Only Instant Conferences (XJG-xxxx) appear in the global Calls tab.
+      // Group calls and Room lounges stay strictly inside their own Group/Room.
+      if (!confId.startsWith('meet:')) continue;
 
       const peers = Array.from(entry.peers.values());
       if (peers.length === 0) continue;
@@ -121,7 +126,7 @@ function attachSocketHub(io, app) {
     const gid = Number(groupId);
     if (!gid) return;
     const audioEntry = confRooms.get(`group-audio:${gid}`);
-    const videoEntry = confRooms.get(`group-video:${gid}`);
+    const videoEntry = confRooms.get(`group-video:${gid}`) || confRooms.get(`group:${gid}`);
     const entry = videoEntry || audioEntry;
     const callType = videoEntry ? 'video' : 'audio';
     const peers = entry ? Array.from(entry.peers.values()) : [];
@@ -156,11 +161,13 @@ function attachSocketHub(io, app) {
     socket.leave(`conf:${confId}`);
     socket.data.confId = null;
     if (confId.startsWith('room:')) {
+      const liveRoom = liveRooms.get(confId.slice(5));
+      if (liveRoom) broadcastRoomMeta(liveRoom);
       broadcastRoomList();
     }
-    if (confId.startsWith('group-audio:') || confId.startsWith('group-video:')) {
-      const gid = confId.replace(/^group-(audio|video):/, '');
-      broadcastGroupVoiceState(gid);
+    const leftGroupId = extractGroupIdFromConf(confId);
+    if (leftGroupId) {
+      broadcastGroupVoiceState(leftGroupId);
     }
     broadcastActiveConferences();
   }
@@ -747,7 +754,7 @@ function attachSocketHub(io, app) {
       const gid = Number(groupId);
       if (!gid) return;
       const audioEntry = confRooms.get(`group-audio:${gid}`);
-      const videoEntry = confRooms.get(`group-video:${gid}`);
+      const videoEntry = confRooms.get(`group-video:${gid}`) || confRooms.get(`group:${gid}`);
       const entry = videoEntry || audioEntry;
       const callType = videoEntry ? 'video' : 'audio';
       const peers = entry ? Array.from(entry.peers.values()) : [];
@@ -762,14 +769,24 @@ function attachSocketHub(io, app) {
       });
     });
 
-    socket.on('conf:join', ({ confId, callType, displayName, title, unlimited }) => {
+    socket.on('conf:join', async ({ confId, callType, displayName, title, unlimited }) => {
       const cleanId = String(confId || '').trim().toLowerCase();
       if (!cleanId) return;
 
-      const isUnlimited =
-        Boolean(unlimited) ||
-        cleanId.startsWith('group-audio:') ||
-        cleanId.startsWith('group-video:');
+      const targetGroupId = extractGroupIdFromConf(cleanId);
+      let groupMembers = [];
+      if (targetGroupId) {
+        groupMembers = (await db.getGroupMemberUsernames(targetGroupId)).map((u) =>
+          String(u).toLowerCase()
+        );
+        if (!groupMembers.includes(username)) {
+          socket.emit('room:error', { error: 'Only group members can join this group call.' });
+          return;
+        }
+      }
+
+      const isUnlimited = Boolean(unlimited) || Boolean(targetGroupId);
+      const wasEmpty = !confRooms.has(cleanId) || confRooms.get(cleanId).peers.size === 0;
 
       if (socket.data.confId && socket.data.confId !== cleanId) {
         leaveConference(socket);
@@ -811,12 +828,42 @@ function attachSocketHub(io, app) {
       socket.to(`conf:${cleanId}`).emit('conf:peer-joined', selfEntry);
 
       if (cleanId.startsWith('room:')) {
+        const liveRoom = liveRooms.get(cleanId.slice(5));
+        if (liveRoom) broadcastRoomMeta(liveRoom);
         broadcastRoomList();
       }
-      if (cleanId.startsWith('group-audio:') || cleanId.startsWith('group-video:')) {
-        const gid = cleanId.replace(/^group-(audio|video):/, '');
-        broadcastGroupVoiceState(gid);
+
+      if (targetGroupId) {
+        broadcastGroupVoiceState(targetGroupId);
+
+        // Notify offline group members in their Notifications bell + Push when call starts
+        if (wasEmpty) {
+          const mode = callType === 'video' ? 'video' : 'audio';
+          const callerDisplay = displayName || socket.user.displayName || username;
+          const callTitle = String(title || `Group #${targetGroupId}`).slice(0, 80);
+
+          for (const uname of groupMembers) {
+            if (uname === username || isUserOnline(uname)) continue;
+            const savedNotif = await db.createNotification({
+              username: uname,
+              type: 'group_call',
+              sender: username,
+              senderDisplay: callerDisplay,
+              title: `Group ${mode === 'video' ? 'Video' : 'Voice'} Call`,
+              body: `${callerDisplay} started a ${mode === 'video' ? 'video' : 'voice'} call in ${callTitle}.`,
+              callType: mode
+            });
+            io.to(`user:${uname}`).emit('notification:new', savedNotif);
+            sendPushToUser(uname, {
+              title: `Group ${mode === 'video' ? 'Video' : 'Voice'} Call`,
+              body: `${callerDisplay} started a ${mode === 'video' ? 'video' : 'voice'} call in ${callTitle}`,
+              tag: `group-call-${targetGroupId}`,
+              url: '/'
+            }).catch(() => {});
+          }
+        }
       }
+
       broadcastActiveConferences();
     });
 
