@@ -3,3 +3,5 @@ client/node_modules/
 client/dist/
 .env
 *.log
+server/data/local-store.json
+server/.env

@@ -1,17 +1,22 @@
 /**
  * FILE: server/config/db.js
  * PURPOSE: Normalized PostgreSQL Schema + Query Layer (Neon/Railway Cloud Postgres)
- *          with automatic Local In-Memory fallback, Tiered Automated Moderation,
+ *          with Persistent Local JSON Store fallback, Tiered Automated Moderation,
  *          and Notifications / Web Push Subscriptions.
  */
 
 const { Pool } = require('pg');
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 
 const MAX_GROUP_MEMBERS = 3000;
 const STANDARD_REPORT_THRESHOLD = 5;
 const usePostgres = Boolean(process.env.DATABASE_URL);
 let pool = null;
+
+const DATA_DIR = path.join(__dirname, '../data');
+const STORE_FILE = path.join(DATA_DIR, 'local-store.json');
 
 const mem = {
   users: new Map(),
@@ -28,6 +33,75 @@ const mem = {
   pushSubscriptions: [],
   seq: { user: 1, msg: 1, grp: 1, ch: 1, post: 1, st: 1, rpt: 1, ev: 1, notif: 1 }
 };
+
+function serializeMap(map) {
+  return Array.from(map.entries());
+}
+
+function hydrateMap(map, entries) {
+  map.clear();
+  if (!Array.isArray(entries)) return;
+  for (const [k, v] of entries) {
+    map.set(k, v);
+  }
+}
+
+function saveToDisk() {
+  if (usePostgres) return;
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const payload = {
+      users: serializeMap(mem.users),
+      contacts: Array.from(mem.contacts.entries()).map(([k, set]) => [k, Array.from(set)]),
+      messages: mem.messages,
+      groups: serializeMap(mem.groups),
+      groupMembers: mem.groupMembers,
+      groupRequests: mem.groupRequests,
+      channels: serializeMap(mem.channels),
+      statuses: mem.statuses,
+      reports: mem.reports,
+      events: mem.events,
+      notifications: mem.notifications,
+      pushSubscriptions: mem.pushSubscriptions,
+      seq: mem.seq
+    };
+    fs.writeFileSync(STORE_FILE, JSON.stringify(payload, null, 2), 'utf8');
+  } catch (err) {
+    console.error('[DB] Failed saving local store:', err.message);
+  }
+}
+
+function loadFromDisk() {
+  if (usePostgres) return;
+  try {
+    if (!fs.existsSync(STORE_FILE)) return;
+    const raw = fs.readFileSync(STORE_FILE, 'utf8');
+    const data = JSON.parse(raw);
+    hydrateMap(mem.users, data.users);
+    mem.contacts.clear();
+    if (Array.isArray(data.contacts)) {
+      for (const [k, arr] of data.contacts) {
+        mem.contacts.set(k, new Set(Array.isArray(arr) ? arr : []));
+      }
+    }
+    if (Array.isArray(data.messages)) mem.messages = data.messages;
+    hydrateMap(mem.groups, data.groups);
+    if (Array.isArray(data.groupMembers)) mem.groupMembers = data.groupMembers;
+    if (Array.isArray(data.groupRequests)) mem.groupRequests = data.groupRequests;
+    hydrateMap(mem.channels, data.channels);
+    if (Array.isArray(data.statuses)) mem.statuses = data.statuses;
+    if (Array.isArray(data.reports)) mem.reports = data.reports;
+    if (Array.isArray(data.events)) mem.events = data.events;
+    if (Array.isArray(data.notifications)) mem.notifications = data.notifications;
+    if (Array.isArray(data.pushSubscriptions)) mem.pushSubscriptions = data.pushSubscriptions;
+    if (data.seq && typeof data.seq === 'object') {
+      mem.seq = { ...mem.seq, ...data.seq };
+    }
+    console.log('[DB] Loaded persistent local store from server/data/local-store.json');
+  } catch (err) {
+    console.error('[DB] Failed loading local store:', err.message);
+  }
+}
 
 if (usePostgres) {
   pool = new Pool({
@@ -233,7 +307,8 @@ async function initDB() {
     `);
     console.log('[DB] Connected to Cloud PostgreSQL (normalized schema ready).');
   } else {
-    console.log('[DB] Local In-Memory Mode active (add DATABASE_URL to .env for cloud Postgres).');
+    console.log('[DB] Local Persistent JSON Mode active (server/data/local-store.json).');
+    loadFromDisk();
   }
 
   const adminUser = (process.env.ADMIN_USERNAME || 'admin').trim();
@@ -249,6 +324,7 @@ async function initDB() {
     });
     console.log(`[DB] Seeded Admin account -> "${adminUser}" / "${adminPass}"`);
   }
+  saveToDisk();
 }
 
 // --- SECTION 3: Users & Zero-Knowledge Key Vault ---
@@ -278,6 +354,7 @@ async function createUser(data) {
       created_at: new Date().toISOString()
     };
     mem.users.set(u.username, u);
+    saveToDisk();
     return u;
   }
 
@@ -335,6 +412,7 @@ async function updateUserProfile(username, { displayName, bio, avatarData }) {
     if (avatarData !== undefined) {
       u.avatar_data = avatarData || null;
     }
+    saveToDisk();
     return {
       id: u.id,
       username: u.username,
@@ -379,6 +457,7 @@ async function resetUserPasswordAndVault(username, data) {
     u.vault_iv = data.vaultIv;
     u.vault_salt = data.vaultSalt;
     u.last_seen = new Date().toISOString();
+    saveToDisk();
     return u;
   }
 
@@ -444,7 +523,10 @@ function sanitizePublicUser(u) {
 async function touchLastSeen(username) {
   if (!usePostgres) {
     const u = mem.users.get(username);
-    if (u) u.last_seen = new Date().toISOString();
+    if (u) {
+      u.last_seen = new Date().toISOString();
+      saveToDisk();
+    }
     return;
   }
   await pool.query('UPDATE users SET last_seen = CURRENT_TIMESTAMP WHERE username = $1', [username]);
@@ -482,6 +564,7 @@ async function setUserBan(username, isBanned) {
     const u = mem.users.get(username);
     if (!u || u.role === 'admin') return null;
     u.is_banned = Boolean(isBanned);
+    saveToDisk();
     return u;
   }
   const { rows } = await pool.query(
@@ -501,6 +584,7 @@ async function deleteUser(username) {
     for (const set of mem.contacts.values()) set.delete(clean);
     mem.groupMembers = mem.groupMembers.filter((gm) => gm.username !== clean);
     mem.statuses = mem.statuses.filter((s) => s.username !== clean);
+    saveToDisk();
     return true;
   }
   await pool.query(
@@ -523,6 +607,7 @@ async function addContact(owner, contact) {
     mem.contacts.get(owner).add(contact);
     if (!mem.contacts.has(contact)) mem.contacts.set(contact, new Set());
     mem.contacts.get(contact).add(owner);
+    saveToDisk();
     return;
   }
   await pool.query(
@@ -553,7 +638,10 @@ async function getContacts(owner) {
 
 async function removeContact(owner, contact) {
   if (!usePostgres) {
-    if (mem.contacts.has(owner)) mem.contacts.get(owner).delete(contact);
+    if (mem.contacts.has(owner)) {
+      mem.contacts.get(owner).delete(contact);
+      saveToDisk();
+    }
     return;
   }
   await pool.query(
@@ -590,6 +678,7 @@ async function saveMessage(msg) {
       created_at: new Date().toISOString()
     };
     mem.messages.push(record);
+    saveToDisk();
     return record;
   }
 
@@ -635,9 +724,14 @@ async function getMessagesForRoom(roomKey, limit = 60) {
 
 async function markRoomRead(roomKey, readerUsername) {
   if (!usePostgres) {
+    let changed = false;
     mem.messages.forEach((m) => {
-      if (m.room_key === roomKey && m.receiver === readerUsername) m.is_read = true;
+      if (m.room_key === roomKey && m.receiver === readerUsername && !m.is_read) {
+        m.is_read = true;
+        changed = true;
+      }
     });
+    if (changed) saveToDisk();
     return;
   }
   await pool.query(
@@ -657,6 +751,7 @@ async function getMessageByPacketId(packetId) {
 async function deleteMessagePermanent(packetId) {
   if (!usePostgres) {
     mem.messages = mem.messages.filter((m) => m.packet_id !== packetId);
+    saveToDisk();
     return;
   }
   await pool.query('DELETE FROM messages WHERE packet_id = $1', [packetId]);
@@ -713,6 +808,7 @@ async function createGroup({
         joined_at: new Date().toISOString()
       });
     });
+    saveToDisk();
     return g;
   }
 
@@ -858,6 +954,7 @@ async function addGroupMember(groupId, username, wrappedGroupKey, role = 'member
     mem.groupRequests = mem.groupRequests.filter(
       (r) => !(r.group_id === gid && r.username === username)
     );
+    saveToDisk();
     return;
   }
 
@@ -883,6 +980,7 @@ async function createGroupJoinRequest(groupId, username, invitedBy) {
         invited_by: invitedBy,
         created_at: new Date().toISOString()
       });
+      saveToDisk();
     }
     return;
   }
@@ -899,6 +997,7 @@ async function removeGroupJoinRequest(groupId, username) {
     mem.groupRequests = mem.groupRequests.filter(
       (r) => !(r.group_id === gid && r.username === username)
     );
+    saveToDisk();
     return;
   }
   await pool.query(
@@ -911,7 +1010,10 @@ async function updateGroupMemberRole(groupId, username, newRole) {
   const gid = Number(groupId);
   if (!usePostgres) {
     const gm = mem.groupMembers.find((x) => x.group_id === gid && x.username === username);
-    if (gm) gm.role = newRole;
+    if (gm) {
+      gm.role = newRole;
+      saveToDisk();
+    }
     return;
   }
   await pool.query(
@@ -926,6 +1028,7 @@ async function removeGroupMember(groupId, username) {
     mem.groupMembers = mem.groupMembers.filter(
       (gm) => !(gm.group_id === gid && gm.username === username)
     );
+    saveToDisk();
     return;
   }
   await pool.query(
@@ -942,6 +1045,7 @@ async function deleteGroup(groupId) {
     mem.groupMembers = mem.groupMembers.filter((gm) => gm.group_id !== gid);
     mem.groupRequests = mem.groupRequests.filter((r) => r.group_id !== gid);
     mem.messages = mem.messages.filter((m) => m.room_key !== roomKey);
+    saveToDisk();
     return;
   }
   await pool.query('DELETE FROM messages WHERE room_key = $1', [roomKey]);
@@ -960,6 +1064,7 @@ async function updateGroupSettings(groupId, patch) {
     if (typeof patch.allowMembersToAdd === 'boolean') g.allow_members_to_add = patch.allowMembersToAdd;
     if (typeof patch.allowMembersToEdit === 'boolean') g.allow_members_to_edit = patch.allowMembersToEdit;
     if (typeof patch.isSearchable === 'boolean') g.is_searchable = patch.isSearchable;
+    saveToDisk();
     return g;
   }
 
@@ -1135,6 +1240,7 @@ async function createChannel({ handle, name, description, ownerUsername }) {
       posts: []
     };
     mem.channels.set(id, ch);
+    saveToDisk();
     return ch;
   }
   const { rows } = await pool.query(
@@ -1180,6 +1286,7 @@ async function addChannelPost({ channelId, author, content }) {
       created_at: new Date().toISOString()
     };
     ch.posts.push(post);
+    saveToDisk();
     return post;
   }
   const { rows } = await pool.query(
@@ -1228,6 +1335,7 @@ async function createStatus({
       expires_at: expiresAt
     };
     mem.statuses.unshift(st);
+    saveToDisk();
     return st;
   }
 
@@ -1311,7 +1419,10 @@ async function markStatusViewed(statusId, viewerUsername) {
     const st = mem.statuses.find((s) => s.id === sid);
     if (st && st.username !== viewerUsername) {
       if (!st.viewers) st.viewers = [];
-      if (!st.viewers.includes(viewerUsername)) st.viewers.unshift(viewerUsername);
+      if (!st.viewers.includes(viewerUsername)) {
+        st.viewers.unshift(viewerUsername);
+        saveToDisk();
+      }
     }
     return;
   }
@@ -1326,6 +1437,7 @@ async function deleteStatus(statusId, ownerUsername) {
   const sid = Number(statusId);
   if (!usePostgres) {
     mem.statuses = mem.statuses.filter((s) => !(s.id === sid && s.username === ownerUsername));
+    saveToDisk();
     return;
   }
   await pool.query('DELETE FROM statuses WHERE id = $1 AND username = $2', [sid, ownerUsername]);
@@ -1493,6 +1605,8 @@ async function createReport({
     }
   }
 
+  if (!usePostgres) saveToDisk();
+
   return {
     report: reportRecord,
     uniqueCount,
@@ -1570,6 +1684,7 @@ async function resolveReport(reportId, { action, adminUsername }) {
         actor: adminUsername,
         details: `Suspended @${targetReport.reporter_username} for submitting a false critical report against @${targetReport.target_id}.`
       });
+      if (!usePostgres) saveToDisk();
       return { report: targetReport, falseReporterSuspended: targetReport.reporter_username };
     }
 
@@ -1578,6 +1693,7 @@ async function resolveReport(reportId, { action, adminUsername }) {
       actor: adminUsername,
       details: `Dismissed report #${rid} on ${targetReport.target_type}:${targetReport.target_id}.`
     });
+    if (!usePostgres) saveToDisk();
     return { report: targetReport };
   }
 
@@ -1608,6 +1724,7 @@ async function resolveReport(reportId, { action, adminUsername }) {
       actor: adminUsername,
       details: `Confirmed report #${rid} and enforced action on ${targetReport.target_type}:${targetReport.target_id}.`
     });
+    if (!usePostgres) saveToDisk();
     return { report: targetReport, enforcedTarget: targetReport.target_id };
   }
 
@@ -1625,6 +1742,7 @@ async function logEvent({ eventType, actor = 'system', details }) {
       created_at: new Date().toISOString()
     });
     if (mem.events.length > 200) mem.events.pop();
+    saveToDisk();
     return;
   }
   await pool.query(
@@ -1661,7 +1779,7 @@ async function getAdminTelemetry() {
   }
 
   return {
-    storageMode: usePostgres ? 'Cloud PostgreSQL' : 'Local In-Memory Fallback',
+    storageMode: usePostgres ? 'Cloud PostgreSQL' : 'Local Persistent JSON Store',
     totalUsers: allUsers.length,
     totalGroups: usePostgres
       ? (await pool.query('SELECT COUNT(*)::int AS c FROM groups')).rows[0].c
@@ -1687,6 +1805,7 @@ async function savePushSubscription(username, sub) {
       p256dh: sub.keys.p256dh,
       auth: sub.keys.auth
     });
+    saveToDisk();
     return;
   }
 
@@ -1714,6 +1833,7 @@ async function getPushSubscriptions(username) {
 async function deletePushSubscription(endpoint) {
   if (!usePostgres) {
     mem.pushSubscriptions = mem.pushSubscriptions.filter((s) => s.endpoint !== endpoint);
+    saveToDisk();
     return;
   }
   await pool.query('DELETE FROM push_subscriptions WHERE endpoint = $1', [endpoint]);
@@ -1735,6 +1855,7 @@ async function createNotification({ username, type, sender, senderDisplay, title
       created_at: new Date().toISOString()
     };
     mem.notifications.unshift(rec);
+    saveToDisk();
     return rec;
   }
   const { rows } = await pool.query(
@@ -1760,9 +1881,14 @@ async function getNotifications(username, limit = 40) {
 async function markAllNotificationsRead(username) {
   const cleanUser = String(username || '').trim().toLowerCase();
   if (!usePostgres) {
+    let changed = false;
     mem.notifications.forEach((n) => {
-      if (n.username === cleanUser) n.is_read = true;
+      if (n.username === cleanUser && !n.is_read) {
+        n.is_read = true;
+        changed = true;
+      }
     });
+    if (changed) saveToDisk();
     return;
   }
   await pool.query('UPDATE notifications SET is_read = TRUE WHERE username = $1', [cleanUser]);
@@ -1775,9 +1901,20 @@ async function deleteNotification(id, username) {
     mem.notifications = mem.notifications.filter(
       (n) => !(n.id === nid && n.username === cleanUser)
     );
+    saveToDisk();
     return;
   }
   await pool.query('DELETE FROM notifications WHERE id = $1 AND username = $2', [nid, cleanUser]);
+}
+
+async function clearAllNotifications(username) {
+  const cleanUser = String(username || '').trim().toLowerCase();
+  if (!usePostgres) {
+    mem.notifications = mem.notifications.filter((n) => n.username !== cleanUser);
+    saveToDisk();
+    return;
+  }
+  await pool.query('DELETE FROM notifications WHERE username = $1', [cleanUser]);
 }
 
 module.exports = {
@@ -1838,5 +1975,6 @@ module.exports = {
   createNotification,
   getNotifications,
   markAllNotificationsRead,
-  deleteNotification
+  deleteNotification,
+  clearAllNotifications
 };
