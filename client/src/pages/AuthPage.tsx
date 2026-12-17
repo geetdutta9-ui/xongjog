@@ -36,7 +36,6 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
-  // Theme State: Defaults to crisp Brevo Light Mode
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
     const saved = localStorage.getItem(THEME_STORAGE_KEY);
     if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
@@ -62,12 +61,10 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
 
   const isDark = themeMode === 'dark' || (themeMode === 'system' && systemDark);
 
-  // Sign In State
   const [loginId, setLoginId] = useState('');
   const [loginPass, setLoginPass] = useState('');
   const [showLoginPass, setShowLoginPass] = useState(false);
 
-  // Create Account State
   const [regName, setRegName] = useState('');
   const [regId, setRegId] = useState('');
   const [regEmail, setRegEmail] = useState('');
@@ -82,7 +79,6 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
   const [regConfirm, setRegConfirm] = useState('');
   const [showRegPass, setShowRegPass] = useState(false);
 
-  // Forgot Password State
   const [resetIdentifier, setResetIdentifier] = useState('');
   const [resetResolvedEmail, setResetResolvedEmail] = useState('');
   const [resetOtp, setResetOtp] = useState('');
@@ -363,7 +359,6 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
     }
   }
 
-  // Brevo-inspired clean light tokens + refined dark emerald companion
   const inputClass = isDark
     ? 'bg-[#0E1111] border-[#262D2D] text-zinc-100 placeholder-zinc-500 focus:border-[#0B996E] focus:ring-2 focus:ring-[#0B996E]/20'
     : 'bg-[#FAF9F5] border-[#DFDFD7] text-[#1B1B1B] placeholder-[#8A8D93] focus:bg-white focus:border-[#0B996E] focus:ring-2 focus:ring-[#0B996E]/15';
@@ -422,7 +417,7 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
 
   return (
     <div
-      className={`min-h-[100dvh] w-full flex flex-col justify-between px-4 py-5 sm:px-8 sm:py-7 transition-colors duration-300 ${
+      className={`min-h-[100dvh] w-full flex flex-col justify-between px-3 py-3 sm:px-8 sm:py-7 pb-20 sm:pb-7 transition-colors duration-300 ${
         isDark ? 'bg-[#0E1111] text-zinc-100' : 'bg-[#F7F7F3] text-[#1B1B1B]'
       }`}
     >
@@ -439,15 +434,16 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
         .cw-anim-right { animation: cwSlideFromRight 240ms cubic-bezier(0.22, 1, 0.36, 1) both; }
       `}</style>
 
-      {/* Top Bar: Brevo-Clean Brand Wordmark + Theme Switcher */}
-      <header className="w-full max-w-5xl mx-auto flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5">
+      <header className="w-full max-w-5xl mx-auto flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
           <XongjogLogo />
-          <div className="leading-tight">
-            <div className="flex items-center gap-2">
-              <span className="font-bold text-lg tracking-tight text-[#0B996E]">Xongjog</span>
+          <div className="leading-tight min-w-0">
+            <div className="flex items-center gap-1.5">
+              <span className="font-bold text-base sm:text-lg tracking-tight text-[#0B996E] truncate">
+                Xongjog
+              </span>
               <span
-                className={`text-[11px] font-semibold px-2 py-0.5 rounded-full ${
+                className={`text-[10px] sm:text-[11px] font-semibold px-2 py-0.5 rounded-full shrink-0 ${
                   isDark
                     ? 'bg-[#1D2424] text-emerald-300 border border-[#2B3535]'
                     : 'bg-[#EFECE1] text-[#524B38]'
@@ -456,12 +452,12 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
                 সংযোগ
               </span>
             </div>
-            <p className={`text-[10px] font-medium ${mutedClass}`}>by Geetartha</p>
+            <p className={`text-[10px] font-medium truncate ${mutedClass}`}>by Geetartha</p>
           </div>
         </div>
 
         <div
-          className={`inline-flex items-center p-1 rounded-full border ${
+          className={`inline-flex items-center p-1 rounded-full border shrink-0 ${
             isDark
               ? 'bg-[#151919] border-[#252B2B]'
               : 'bg-white border-[#E5E5DF] shadow-xs'
@@ -482,7 +478,7 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
                 key={id}
                 type="button"
                 onClick={() => setThemeMode(id)}
-                className={`px-3 py-1.5 rounded-full text-[11px] font-semibold flex items-center gap-1.5 transition cursor-pointer ${
+                className={`px-2.5 sm:px-3 py-1.5 rounded-full text-[11px] font-semibold flex items-center gap-1.5 transition cursor-pointer ${
                   active
                     ? isDark
                       ? 'bg-[#0B996E] text-white'
@@ -500,19 +496,17 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
         </div>
       </header>
 
-      {/* Center Single Premium Card */}
-      <main className="w-full max-w-[440px] mx-auto my-6">
+      <main className="w-full max-w-[440px] mx-auto my-3 sm:my-6">
         <div
-          className={`w-full rounded-3xl border p-6 sm:p-8 transition-colors ${
+          className={`w-full rounded-3xl border p-4 sm:p-8 transition-colors ${
             isDark
               ? 'bg-[#151919] border-[#252B2B] shadow-2xl shadow-black/40'
               : 'bg-white border-[#E7E7E1] shadow-[0_8px_30px_rgba(27,27,27,0.05)]'
           }`}
         >
-          {/* Smooth Mint Pill Switcher */}
           {view !== 'forgot' && (
             <div
-              className={`relative grid grid-cols-2 p-1 rounded-full border mb-6 ${
+              className={`relative grid grid-cols-2 p-1 rounded-full border mb-4 sm:mb-6 ${
                 isDark ? 'bg-[#0E1111] border-[#252B2B]' : 'bg-[#F5F5F0] border-[#E7E7E1]'
               }`}
             >
@@ -562,16 +556,16 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
 
           <div className="overflow-hidden">
             {view === 'login' ? (
-              <form key="login-form" onSubmit={handleLogin} className="space-y-4 cw-anim-left">
-                <div className="text-center mb-3">
-                  <h1 className="text-2xl font-bold tracking-tight">Welcome back</h1>
-                  <p className={`text-xs mt-1.5 ${mutedClass}`}>
+              <form key="login-form" onSubmit={handleLogin} className="space-y-3.5 cw-anim-left">
+                <div className="text-center mb-2">
+                  <h1 className="text-xl sm:text-2xl font-bold tracking-tight">Welcome back</h1>
+                  <p className={`text-xs mt-1 ${mutedClass}`}>
                     Enter your Xongjog ID or email to unlock your private vault.
                   </p>
                 </div>
 
                 <div>
-                  <label className={`block text-xs font-semibold mb-1.5 ${labelClass}`}>
+                  <label className={`block text-xs font-semibold mb-1 ${labelClass}`}>
                     Xongjog ID or Email
                   </label>
                   <div className="relative">
@@ -585,13 +579,13 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
                       placeholder="geet2005"
                       autoComplete="username"
                       required
-                      className={`w-full h-11 pl-10 pr-3.5 rounded-xl border text-base sm:text-sm focus:outline-none transition ${inputClass}`}
+                      className={`w-full h-11 pl-10 pr-3.5 rounded-xl border text-sm focus:outline-none transition ${inputClass}`}
                     />
                   </div>
                 </div>
 
                 <div>
-                  <div className="flex items-center justify-between mb-1.5">
+                  <div className="flex items-center justify-between mb-1">
                     <label className={`text-xs font-semibold ${labelClass}`}>Password</label>
                     <button
                       type="button"
@@ -620,7 +614,7 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
                       placeholder="Enter your password"
                       autoComplete="current-password"
                       required
-                      className={`w-full h-11 px-3.5 pr-11 rounded-xl border text-base sm:text-sm focus:outline-none transition ${inputClass}`}
+                      className={`w-full h-11 px-3.5 pr-11 rounded-xl border text-sm focus:outline-none transition ${inputClass}`}
                     />
                     <button
                       type="button"
@@ -650,10 +644,12 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
               <form
                 key="register-form"
                 onSubmit={handleRegister}
-                className="space-y-3.5 cw-anim-right"
+                className="space-y-3 cw-anim-right"
               >
                 <div className="text-center mb-1">
-                  <h1 className="text-2xl font-bold tracking-tight">Create your Xongjog ID</h1>
+                  <h1 className="text-xl sm:text-2xl font-bold tracking-tight">
+                    Create your Xongjog ID
+                  </h1>
                   <p className={`text-xs mt-1 ${mutedClass}`}>
                     Verify your email once — encryption keys stay private on your device.
                   </p>
@@ -668,7 +664,7 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
                     value={regName}
                     onChange={(e) => setRegName(e.target.value)}
                     placeholder="Geetartha Dutta"
-                    className={`w-full h-10 px-3.5 rounded-xl border text-base sm:text-sm focus:outline-none transition ${inputClass}`}
+                    className={`w-full h-10 px-3.5 rounded-xl border text-sm focus:outline-none transition ${inputClass}`}
                   />
                 </div>
 
@@ -690,7 +686,7 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
                       placeholder="geet_it"
                       autoComplete="username"
                       required
-                      className={`w-full h-10 pl-10 pr-3.5 rounded-xl border text-base sm:text-sm focus:outline-none transition ${inputClass}`}
+                      className={`w-full h-10 pl-10 pr-3.5 rounded-xl border text-sm focus:outline-none transition ${inputClass}`}
                     />
                   </div>
                 </div>
@@ -699,10 +695,10 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
                   <label className={`block text-xs font-semibold mb-1 ${labelClass}`}>
                     Email Address
                   </label>
-                  <div className="flex gap-2">
+                  <div className="flex gap-1.5">
                     <div className="relative flex-1 min-w-0">
                       <Mail
-                        className={`w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 ${mutedClass}`}
+                        className={`w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 ${mutedClass}`}
                       />
                       <input
                         type="email"
@@ -719,14 +715,14 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
                         placeholder="you@gmail.com"
                         autoComplete="email"
                         required
-                        className={`w-full h-10 pl-10 pr-3 rounded-xl border text-base sm:text-sm focus:outline-none transition ${inputClass}`}
+                        className={`w-full h-10 pl-9 pr-2.5 rounded-xl border text-sm focus:outline-none transition ${inputClass}`}
                       />
                     </div>
                     <button
                       type="button"
                       disabled={otpBusy || otpCooldown > 0 || !regEmail.trim()}
                       onClick={handleSendOtp}
-                      className={`h-10 px-4 rounded-xl text-xs font-semibold shrink-0 transition cursor-pointer disabled:opacity-50 ${softPillBtnClass}`}
+                      className={`h-10 px-3 rounded-xl text-xs font-semibold shrink-0 transition cursor-pointer disabled:opacity-50 ${softPillBtnClass}`}
                     >
                       {otpBusy
                         ? 'Sending...'
@@ -738,7 +734,7 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
                     </button>
                   </div>
                   {otpNotice && (
-                    <p className="mt-1.5 text-[11px] font-medium text-[#0B996E] leading-snug">
+                    <p className="mt-1 text-[11px] font-medium text-[#0B996E] leading-snug">
                       {otpNotice}
                     </p>
                   )}
@@ -788,7 +784,7 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
                       placeholder="Create a strong password"
                       autoComplete="new-password"
                       required
-                      className={`w-full h-10 px-3.5 pr-11 rounded-xl border text-base sm:text-sm focus:outline-none transition ${inputClass}`}
+                      className={`w-full h-10 px-3.5 pr-11 rounded-xl border text-sm focus:outline-none transition ${inputClass}`}
                     />
                     <button
                       type="button"
@@ -800,7 +796,7 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
                     </button>
                   </div>
 
-                  <div className="mt-2">
+                  <div className="mt-1.5">
                     <div className="grid grid-cols-4 gap-1.5 mb-1">
                       {[1, 2, 3, 4].map((level) => (
                         <div
@@ -840,7 +836,7 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
                     placeholder="Re-enter password"
                     autoComplete="new-password"
                     required
-                    className={`w-full h-10 px-3.5 rounded-xl border text-base sm:text-sm focus:outline-none transition ${inputClass}`}
+                    className={`w-full h-10 px-3.5 rounded-xl border text-sm focus:outline-none transition ${inputClass}`}
                   />
                 </div>
 
@@ -858,11 +854,10 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
                 </button>
               </form>
             ) : (
-              /* FORGOT PASSWORD VIEW */
               <form
                 key="forgot-form"
                 onSubmit={handleResetPassword}
-                className="space-y-3.5 cw-anim-right"
+                className="space-y-3 cw-anim-right"
               >
                 <button
                   type="button"
@@ -876,7 +871,9 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
                 </button>
 
                 <div className="text-center">
-                  <h1 className="text-2xl font-bold tracking-tight">Reset your password</h1>
+                  <h1 className="text-xl sm:text-2xl font-bold tracking-tight">
+                    Reset your password
+                  </h1>
                   <p className={`text-xs mt-1 ${mutedClass}`}>
                     Verify your registered email with a 6-digit OTP to set a new password.
                   </p>
@@ -886,10 +883,10 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
                   <label className={`block text-xs font-semibold mb-1 ${labelClass}`}>
                     Registered Email or Xongjog ID
                   </label>
-                  <div className="flex gap-2">
+                  <div className="flex gap-1.5">
                     <div className="relative flex-1 min-w-0">
                       <Mail
-                        className={`w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 ${mutedClass}`}
+                        className={`w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 ${mutedClass}`}
                       />
                       <input
                         type="text"
@@ -905,14 +902,14 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
                         }}
                         placeholder="you@gmail.com or geet_it"
                         required
-                        className={`w-full h-10 pl-10 pr-3 rounded-xl border text-base sm:text-sm focus:outline-none transition ${inputClass}`}
+                        className={`w-full h-10 pl-9 pr-2.5 rounded-xl border text-sm focus:outline-none transition ${inputClass}`}
                       />
                     </div>
                     <button
                       type="button"
                       disabled={resetOtpBusy || resetCooldown > 0 || !resetIdentifier.trim()}
                       onClick={handleSendResetOtp}
-                      className={`h-10 px-4 rounded-xl text-xs font-semibold shrink-0 transition cursor-pointer disabled:opacity-50 ${softPillBtnClass}`}
+                      className={`h-10 px-3 rounded-xl text-xs font-semibold shrink-0 transition cursor-pointer disabled:opacity-50 ${softPillBtnClass}`}
                     >
                       {resetOtpBusy
                         ? 'Sending...'
@@ -924,14 +921,14 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
                     </button>
                   </div>
                   {resetOtpNotice && (
-                    <p className="mt-1.5 text-[11px] font-medium text-[#0B996E] leading-snug">
+                    <p className="mt-1 text-[11px] font-medium text-[#0B996E] leading-snug">
                       {resetOtpNotice}
                     </p>
                   )}
                 </div>
 
                 {resetOtpSent && (
-                  <div className="space-y-3.5 cw-anim-right">
+                  <div className="space-y-3 cw-anim-right">
                     <div>
                       <div className="flex items-center justify-between mb-1">
                         <label className={`text-xs font-semibold ${labelClass}`}>
@@ -974,7 +971,7 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
                           placeholder="Create a new password"
                           autoComplete="new-password"
                           required
-                          className={`w-full h-10 px-3.5 pr-11 rounded-xl border text-base sm:text-sm focus:outline-none transition ${inputClass}`}
+                          className={`w-full h-10 px-3.5 pr-11 rounded-xl border text-sm focus:outline-none transition ${inputClass}`}
                         />
                         <button
                           type="button"
@@ -990,7 +987,7 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
                         </button>
                       </div>
 
-                      <div className="mt-2">
+                      <div className="mt-1.5">
                         <div className="grid grid-cols-4 gap-1.5 mb-1">
                           {[1, 2, 3, 4].map((level) => (
                             <div
@@ -1030,7 +1027,7 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
                         placeholder="Re-enter new password"
                         autoComplete="new-password"
                         required
-                        className={`w-full h-10 px-3.5 rounded-xl border text-base sm:text-sm focus:outline-none transition ${inputClass}`}
+                        className={`w-full h-10 px-3.5 rounded-xl border text-sm focus:outline-none transition ${inputClass}`}
                       />
                     </div>
 
@@ -1082,7 +1079,6 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
         </div>
       </main>
 
-      {/* Clean Encrypted Footer */}
       <footer
         className={`w-full text-center text-[11px] font-medium flex items-center justify-center gap-1.5 ${mutedClass}`}
       >

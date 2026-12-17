@@ -34,7 +34,6 @@ export interface CallModalProps {
   onClose: () => void;
 }
 
-// STUN + OpenRelay TURN (TCP/UDP/TLS 443) so mobile 4G/5G <-> Wi-Fi calls stay connected
 const ICE_CONFIG: RTCConfiguration = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
@@ -73,7 +72,9 @@ const QUICK_PHRASES = [
   'Can you repeat that?'
 ];
 
-// Synthesizes a clean phone ringtone (incoming) or soft dialtone (outgoing) with zero external audio files
+const NO_ANSWER_TIMEOUT_MS = 30_000; // 30s if online and not picked up
+const OFFLINE_TIMEOUT_MS = 10_000; // 10s if user is offline
+
 function startCallTone(mode: 'incoming' | 'outgoing'): () => void {
   let ctx: AudioContext | null = null;
   let timer: number | null = null;
@@ -99,9 +100,8 @@ function startCallTone(mode: 'incoming' | 'outgoing'): () => void {
       osc2.type = 'sine';
 
       if (mode === 'incoming') {
-        // Classic pleasant dual-tone incoming ring
-        osc1.frequency.setValueAtTime(523.25, now); // C5
-        osc2.frequency.setValueAtTime(659.25, now); // E5
+        osc1.frequency.setValueAtTime(523.25, now);
+        osc2.frequency.setValueAtTime(659.25, now);
         gain.gain.exponentialRampToValueAtTime(0.14, now + 0.04);
         gain.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
 
@@ -118,7 +118,6 @@ function startCallTone(mode: 'incoming' | 'outgoing'): () => void {
           navigator.vibrate([260, 140, 260]);
         }
       } else {
-        // Soft outgoing ringback tone
         osc1.frequency.setValueAtTime(440, now);
         osc2.frequency.setValueAtTime(480, now);
         gain.gain.exponentialRampToValueAtTime(0.05, now + 0.05);
@@ -134,7 +133,7 @@ function startCallTone(mode: 'incoming' | 'outgoing'): () => void {
         osc2.stop(now + 0.8);
       }
     } catch {
-      // Ignore browser autoplay block until user interacts
+      // Ignore browser autoplay block
     }
   };
 
@@ -173,6 +172,7 @@ export default function CallModal({
   const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
   const subtitleTimerRef = useRef<number | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
+  const callTimeoutRef = useRef<number | null>(null);
 
   const isVideoMode = callType === 'video';
   const targetPeerId = (peer.username || peer.id).trim().toLowerCase();
@@ -180,6 +180,7 @@ export default function CallModal({
   const [callState, setCallState] = useState<'ringing' | 'connecting' | 'connected' | 'ended'>(
     direction === 'incoming' ? 'ringing' : 'connecting'
   );
+  const [peerOffline, setPeerOffline] = useState(false);
   const [micOn, setMicOn] = useState(true);
   const [camOn, setCamOn] = useState(isVideoMode);
   const [hasRemoteVideo, setHasRemoteVideo] = useState(false);
@@ -190,7 +191,13 @@ export default function CallModal({
   const [manualText, setManualText] = useState('');
   const [error, setError] = useState('');
 
-  // Play incoming ringtone or outgoing dialtone while waiting to connect
+  const clearCallTimer = useCallback(() => {
+    if (callTimeoutRef.current) {
+      window.clearTimeout(callTimeoutRef.current);
+      callTimeoutRef.current = null;
+    }
+  }, []);
+
   useEffect(() => {
     if (callState === 'ringing' && direction === 'incoming') {
       return startCallTone('incoming');
@@ -248,6 +255,7 @@ export default function CallModal({
   );
 
   const cleanupAll = useCallback(() => {
+    clearCallTimer();
     if (subtitleTimerRef.current) {
       window.clearTimeout(subtitleTimerRef.current);
       subtitleTimerRef.current = null;
@@ -272,14 +280,26 @@ export default function CallModal({
       localStreamRef.current = null;
     }
     remoteStreamRef.current = null;
-  }, []);
+  }, [clearCallTimer]);
 
   const handleEndCall = useCallback(() => {
+    clearCallTimer();
     socket.emit('call:end', { to: targetPeerId });
     cleanupAll();
     setCallState('ended');
     onClose();
-  }, [cleanupAll, onClose, socket, targetPeerId]);
+  }, [cleanupAll, clearCallTimer, onClose, socket, targetPeerId]);
+
+  // Arm 30s unanswered timer for outgoing calls; switch to 10s if peer is offline
+  const armOutgoingTimer = useCallback(
+    (durationMs: number) => {
+      clearCallTimer();
+      callTimeoutRef.current = window.setTimeout(() => {
+        handleEndCall();
+      }, durationMs);
+    },
+    [clearCallTimer, handleEndCall]
+  );
 
   const wireDataChannel = useCallback(
     (channel: RTCDataChannel) => {
@@ -303,6 +323,7 @@ export default function CallModal({
     async (acceptIncoming = false) => {
       try {
         setError('');
+        setPeerOffline(false);
         setCallState('connecting');
 
         const stream = await navigator.mediaDevices.getUserMedia({
@@ -342,7 +363,9 @@ export default function CallModal({
               remoteVideoRef.current.play().catch(() => {});
             }
           }
+          clearCallTimer();
           setError('');
+          setPeerOffline(false);
           setCallState('connected');
         };
 
@@ -355,14 +378,15 @@ export default function CallModal({
           }
         };
 
-        // Graceful connection recovery with ICE restart instead of instant error
         pc.onconnectionstatechange = () => {
           if (pc.connectionState === 'connected') {
+            clearCallTimer();
             if (reconnectTimerRef.current) {
               window.clearTimeout(reconnectTimerRef.current);
               reconnectTimerRef.current = null;
             }
             setError('');
+            setPeerOffline(false);
             setCallState('connected');
           } else if (pc.connectionState === 'disconnected') {
             setError('Reconnecting...');
@@ -386,6 +410,7 @@ export default function CallModal({
         pc.ondatachannel = (event) => wireDataChannel(event.channel);
 
         if (acceptIncoming && incomingOffer) {
+          clearCallTimer();
           await pc.setRemoteDescription(new RTCSessionDescription(incomingOffer));
           for (const candidate of pendingIceRef.current) {
             await pc.addIceCandidate(new RTCIceCandidate(candidate));
@@ -408,15 +433,25 @@ export default function CallModal({
             callType,
             offer
           });
+          armOutgoingTimer(NO_ANSWER_TIMEOUT_MS);
         }
       } catch (err: unknown) {
         setError(err instanceof Error ? err.message : 'Unable to access camera or microphone.');
       }
     },
-    [callType, currentUser, incomingOffer, isVideoMode, socket, targetPeerId, wireDataChannel]
+    [
+      armOutgoingTimer,
+      callType,
+      clearCallTimer,
+      currentUser,
+      incomingOffer,
+      isVideoMode,
+      socket,
+      targetPeerId,
+      wireDataChannel
+    ]
   );
 
-  // Re-attach media streams cleanly whenever switching between Fullscreen and Floating PiP
   useEffect(() => {
     if (localVideoRef.current && localStreamRef.current) {
       localVideoRef.current.srcObject = localStreamRef.current;
@@ -437,6 +472,8 @@ export default function CallModal({
     }
 
     const onAnswer = async ({ answer }: { answer: RTCSessionDescriptionInit }) => {
+      clearCallTimer();
+      setPeerOffline(false);
       const pc = pcRef.current;
       if (!pc) return;
       await pc.setRemoteDescription(new RTCSessionDescription(answer));
@@ -445,6 +482,15 @@ export default function CallModal({
       }
       pendingIceRef.current = [];
       setCallState('connected');
+    };
+
+    const onPeerOffline = ({ to }: { to?: string }) => {
+      const cleanTo = String(to || '').toLowerCase();
+      if (cleanTo && cleanTo !== targetPeerId) return;
+      setPeerOffline(true);
+      if (direction === 'outgoing') {
+        armOutgoingTimer(OFFLINE_TIMEOUT_MS);
+      }
     };
 
     const onIceCandidate = async ({ candidate }: { candidate: RTCIceCandidateInit }) => {
@@ -473,26 +519,31 @@ export default function CallModal({
     };
 
     socket.on('call:answer', onAnswer);
+    socket.on('call:peer_offline', onPeerOffline);
     socket.on('call:ice-candidate', onIceCandidate);
     socket.on('call:caption', onRemoteCaption);
     socket.on('call:end', onRemoteEnd);
 
     return () => {
       socket.off('call:answer', onAnswer);
+      socket.off('call:peer_offline', onPeerOffline);
       socket.off('call:ice-candidate', onIceCandidate);
       socket.off('call:caption', onRemoteCaption);
       socket.off('call:end', onRemoteEnd);
       cleanupAll();
     };
   }, [
+    armOutgoingTimer,
     cleanupAll,
+    clearCallTimer,
     direction,
     onClose,
     peer.displayName,
     showSubtitleBriefly,
     socket,
     speakAloud,
-    startPeerConnection
+    startPeerConnection,
+    targetPeerId
   ]);
 
   const toggleMic = () => {
@@ -515,8 +566,12 @@ export default function CallModal({
   };
 
   const peerInitial = (peer.displayName || peer.username).charAt(0).toUpperCase();
+  const statusLabel = peerOffline
+    ? 'User is offline'
+    : callState === 'connecting' && direction === 'outgoing'
+    ? 'Ringing...'
+    : callState;
 
-  // FLOATING PICTURE-IN-PICTURE POPUP MODE (Chat & Call at the same time)
   if (minimized && callState !== 'ringing') {
     return (
       <div className="fixed bottom-20 right-3 sm:right-5 z-50 w-56 sm:w-64 rounded-2xl overflow-hidden bg-[#0f1626] text-white border border-emerald-500/50 shadow-2xl">
@@ -553,7 +608,7 @@ export default function CallModal({
                 {peerInitial}
               </div>
               <span className="text-[11px] text-emerald-300 font-medium capitalize">
-                {callState}
+                {statusLabel}
               </span>
             </div>
           )}
@@ -614,7 +669,6 @@ export default function CallModal({
     >
       <audio ref={remoteAudioRef} autoPlay playsInline />
 
-      {/* Top Bar */}
       <header className="px-4 sm:px-5 py-3.5 border-b border-slate-800/90 bg-[#0f1626] flex items-center justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
           <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-emerald-500 to-teal-700 flex items-center justify-center font-bold text-sm text-white shrink-0">
@@ -631,7 +685,7 @@ export default function CallModal({
               <span>•</span>
               <span>{isVideoMode ? 'Video' : 'Voice'}</span>
               <span>•</span>
-              <span className="capitalize">{callState}</span>
+              <span className={peerOffline ? 'text-amber-400' : 'capitalize'}>{statusLabel}</span>
             </div>
           </div>
         </div>
@@ -649,8 +703,13 @@ export default function CallModal({
         )}
       </header>
 
-      {/* Main Call Stage */}
       <div className="relative flex-1 bg-black flex items-center justify-center overflow-hidden">
+        {peerOffline && callState !== 'connected' && (
+          <div className="absolute top-4 left-1/2 -translate-x-1/2 z-20 px-4 py-2 rounded-full bg-amber-950/95 border border-amber-500/60 text-amber-200 text-xs font-semibold shadow-lg">
+            User is offline — ending in 10s
+          </div>
+        )}
+
         {callState === 'ringing' && direction === 'incoming' ? (
           <div className="text-center p-8 rounded-2xl bg-[#0f1626] border border-slate-800 max-w-sm w-full mx-4 shadow-2xl">
             <div className="w-16 h-16 mx-auto mb-4 rounded-2xl bg-gradient-to-br from-emerald-500 to-teal-700 flex items-center justify-center animate-pulse">
@@ -697,11 +756,11 @@ export default function CallModal({
                 <div className="text-base font-semibold">
                   {peer.displayName || peer.username}
                 </div>
-                <div className="text-xs text-slate-400 mt-1 capitalize">{callState}...</div>
+                <div className="text-xs text-slate-400 mt-1">{statusLabel}...</div>
               </div>
             )}
 
-            <div className="absolute top-4 right-4 w-32 sm:w-52 aspect-video rounded-xl overflow-hidden border border-slate-700 bg-[#0f1626] shadow-2xl">
+            <div className="absolute top-4 right-4 w-28 sm:w-52 aspect-[3/4] sm:aspect-video rounded-xl overflow-hidden border border-slate-700 bg-[#0f1626] shadow-2xl">
               <video
                 ref={localVideoRef}
                 autoPlay
@@ -718,7 +777,7 @@ export default function CallModal({
             </div>
             <h3 className="text-xl font-bold">{peer.displayName || peer.username}</h3>
             <p className="text-xs font-mono text-slate-400 mt-1">
-              @{peer.username} • Voice Call ({callState})
+              @{peer.username} • Voice Call ({statusLabel})
             </p>
             <div className="mt-4 inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs font-medium">
               <Phone className="w-3.5 h-3.5" /> Audio Only • Camera Off
@@ -740,7 +799,6 @@ export default function CallModal({
         )}
       </div>
 
-      {/* Type-to-Voice Bar */}
       {callState === 'connected' && (
         <div className="px-4 py-2.5 bg-[#0f1626] border-t border-slate-800 space-y-2">
           <div className="flex items-center gap-2 overflow-x-auto pb-0.5">
@@ -775,7 +833,6 @@ export default function CallModal({
         </div>
       )}
 
-      {/* Call Controls Footer */}
       <footer className="px-4 py-3.5 bg-[#070b14] border-t border-slate-800 flex flex-wrap items-center justify-center gap-2.5">
         <button
           type="button"

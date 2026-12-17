@@ -60,7 +60,13 @@ function attachSocketHub(io, app) {
   function getRoomListPayload(viewerUsername, viewerRole) {
     const viewer = String(viewerUsername || '').toLowerCase();
     return Array.from(liveRooms.values())
-      .filter((r) => !r.isPrivate || r.createdBy === viewer || r.members.has(viewer) || viewerRole === 'admin')
+      .filter(
+        (r) =>
+          !r.isPrivate ||
+          r.createdBy === viewer ||
+          r.members.has(viewer) ||
+          viewerRole === 'admin'
+      )
       .map((r) => serializeRoomSummary(r, viewer, viewerRole));
   }
 
@@ -212,7 +218,6 @@ function attachSocketHub(io, app) {
       io.to(`user:${frame.receiver}`).emit('encrypted_message', outbound);
       io.to(`user:${frame.sender}`).emit('message_persisted', outbound);
 
-      // Push notification for offline/background direct message
       if (!isUserOnline(frame.receiver)) {
         sendPushToUser(frame.receiver, {
           title: 'New Encrypted Message',
@@ -224,7 +229,6 @@ function attachSocketHub(io, app) {
     }
   }
 
-  // --- SECTION 1: Authenticate Socket Connection via HMAC Token ---
   io.use((socket, next) => {
     const token = socket.handshake.auth?.token;
     const user = verifyToken(token);
@@ -236,7 +240,6 @@ function attachSocketHub(io, app) {
     next();
   });
 
-  // --- SECTION 2: Connection Lifecycle & Real-Time Events ---
   io.on('connection', (socket) => {
     const { username, role } = socket.user;
 
@@ -265,7 +268,6 @@ function attachSocketHub(io, app) {
       onlineSockets.get(cleanUser).add(socket.id);
     });
 
-    // --- Event A: Direct or Group Encrypted Message ---
     socket.on('send_encrypted', async (payload) => {
       try {
         const chatType = payload.chatType === 'group' ? 'group' : 'direct';
@@ -314,7 +316,6 @@ function attachSocketHub(io, app) {
       }
     });
 
-    // --- Event A2: Real-Time Message Emoji Reactions ---
     socket.on('message_reaction', async ({ packetId, chatType, target, emoji }) => {
       if (!packetId || !target) return;
       const reactionPayload = {
@@ -335,7 +336,6 @@ function attachSocketHub(io, app) {
       }
     });
 
-    // --- Event B: Live Typing Indicator ---
     socket.on('typing', ({ to, isTyping }) => {
       if (!to) return;
       const target = String(to).trim().toLowerCase();
@@ -345,7 +345,6 @@ function attachSocketHub(io, app) {
       });
     });
 
-    // --- Event B2: Screenshot Alert (Saved Permanently in Notifications) ---
     socket.on('screenshot_alert', async ({ chatType, target, action }) => {
       if (!target) return;
       const cleanAction = action || 'took a screenshot';
@@ -379,7 +378,6 @@ function attachSocketHub(io, app) {
       }
     });
 
-    // --- Event C: 1-on-1 Direct Call Signaling + Offline/Background Notifications ---
     socket.on('call:offer', async ({ to, from, callType, offer }) => {
       const target = String(to || '').trim().toLowerCase();
       if (!target || !offer) return;
@@ -393,7 +391,6 @@ function attachSocketHub(io, app) {
 
       const targetOnline = isUserOnline(target);
 
-      // Always send OS-level Web Push (reaches user even in another app or background)
       sendPushToUser(target, {
         title: `Incoming ${mode === 'video' ? 'Video' : 'Voice'} Call`,
         body: `${callerDisplay} (@${username}) is calling you on Xongjog`,
@@ -457,7 +454,6 @@ function attachSocketHub(io, app) {
       io.to(`user:${target}`).emit('call:end', { from: username });
     });
 
-    // --- Event C2: WebRTC P2P Large File Signaling ---
     socket.on('webrtc_signal', ({ to, channel = 'call', data }) => {
       const target = String(to || '').trim().toLowerCase();
       if (!target || !data) return;
@@ -469,7 +465,6 @@ function attachSocketHub(io, app) {
       });
     });
 
-    // --- Event C3: Public & Private Passkey-Protected Live Rooms + Admin Powers ---
     socket.on('room:list', () => {
       socket.emit('room:list', getRoomListPayload(username, role));
     });
@@ -515,7 +510,9 @@ function attachSocketHub(io, app) {
       const newRoom = {
         id: slug,
         name: slug,
-        topic: String(topic || (privateFlag ? 'Private passkey-protected room' : 'Public live chatroom'))
+        topic: String(
+          topic || (privateFlag ? 'Private passkey-protected room' : 'Public live chatroom')
+        )
           .trim()
           .slice(0, 100),
         isPrivate: privateFlag,
@@ -562,7 +559,9 @@ function attachSocketHub(io, app) {
         if (!provided || provided !== room.passkey) {
           socket.emit('room:passkey_error', {
             roomId: room.id,
-            error: provided ? 'Incorrect room passkey.' : 'Passkey required to join this private room.'
+            error: provided
+              ? 'Incorrect room passkey.'
+              : 'Passkey required to join this private room.'
           });
           return;
         }
@@ -595,8 +594,14 @@ function attachSocketHub(io, app) {
       if (!room || !cleanText) return;
 
       const admin = isRoomAdmin(room, username, role);
-      if (!admin && (room.kicked.has(username) || (room.isPrivate && !room.members.has(username)))) {
-        socket.emit('room:error', { roomId: room.id, error: 'You do not have access to this room.' });
+      if (
+        !admin &&
+        (room.kicked.has(username) || (room.isPrivate && !room.members.has(username)))
+      ) {
+        socket.emit('room:error', {
+          roomId: room.id,
+          error: 'You do not have access to this room.'
+        });
         return;
       }
 
@@ -727,7 +732,6 @@ function attachSocketHub(io, app) {
       broadcastActiveConferences();
     });
 
-    // --- Event C4: WebRTC Mesh Conferences ---
     socket.on('conf:list', () => {
       socket.emit('conf:active_list', getActiveConferencesPayload());
     });
@@ -843,7 +847,6 @@ function attachSocketHub(io, app) {
       leaveConference(socket);
     });
 
-    // --- Event E: Client-Reported Cryptographic Rejection ---
     socket.on('security_alert_report', async ({ eventType, details }) => {
       const allowed = ['TAMPER_REJECTED', 'REPLAY_REJECTED', 'SIGNATURE_INVALID'];
       if (!allowed.includes(eventType)) return;
@@ -857,7 +860,6 @@ function attachSocketHub(io, app) {
       });
     });
 
-    // --- SECTION 3: Admin SOC MITM Attack Simulator Controls ---
     socket.on('mitm_set_hold', ({ enabled }) => {
       if (role !== 'admin') return;
       mitmState.holdMode = Boolean(enabled);
@@ -923,7 +925,6 @@ function attachSocketHub(io, app) {
       });
     });
 
-    // --- Disconnect & Presence Cleanup ---
     socket.on('disconnect', async () => {
       leaveConference(socket);
 
