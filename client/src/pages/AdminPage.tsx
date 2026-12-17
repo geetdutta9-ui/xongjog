@@ -425,134 +425,191 @@ export default function AdminPage() {
     ? 'bg-[#1B2121] border-[#2A3232] text-zinc-300 hover:text-white hover:border-[#0B996E]/60'
     : 'bg-[#F5F5F0] border-[#E5E5DF] text-[#3F434A] hover:text-[#1B1B1B] hover:bg-[#ECECE5]';
 
-  // 1. XONGJOG EMERALD ADMIN LOGIN GATE
+  // 1. XONGJOG EMERALD ADMIN LOGIN GATE (Matches AuthPage.tsx)
   if (!token || !adminUser) {
     return (
       <div
-        style={canvasStyle}
-        className={`fixed inset-0 overflow-y-auto flex items-center justify-center p-4 sm:p-6 transition-colors duration-300 ${
-          isDark ? 'text-zinc-100' : 'text-[#1B1B1B]'
+        className={`min-h-screen w-full overflow-x-clip overflow-y-auto touch-pan-y flex flex-col justify-between px-3 py-4 sm:px-8 sm:py-6 pb-20 sm:pb-10 transition-colors duration-300 ${
+          isDark ? 'bg-[#0E1111] text-zinc-100' : 'bg-[#F7F7F3] text-[#1B1B1B]'
         }`}
       >
-        <div
-          className={`w-full max-w-md my-auto rounded-3xl border p-7 sm:p-8 shadow-[0_12px_40px_rgba(11,153,110,0.08)] ${cardSurface}`}
-        >
-          <div className="flex items-center justify-between gap-3 mb-6">
-            <div className="flex items-center gap-3">
-              <XongjogLogo />
-              <div>
-                <div className="flex items-center gap-1.5">
-                  <h1 className="text-lg font-bold tracking-tight text-[#0B996E]">
-                    Xongjog Admin
-                  </h1>
-                  <span
-                    className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
-                      isDark
-                        ? 'bg-[#1F2727] text-emerald-300'
-                        : 'bg-[#EFECE1] text-[#524B38]'
-                    }`}
-                  >
-                    সংযোগ
-                  </span>
-                </div>
-                <p className={`text-[11px] font-mono ${textMuted}`}>
-                  ZERO-KNOWLEDGE CONTROL PLANE
-                </p>
-              </div>
-            </div>
-
-            <button
-              type="button"
-              onClick={cycleTheme}
-              title={`Theme: ${themeMode.toUpperCase()}`}
-              className={`w-9 h-9 rounded-full border flex items-center justify-center cursor-pointer transition ${iconBtn}`}
-            >
-              {themeMode === 'light' ? (
-                <Sun className="w-4 h-4 text-amber-500" />
-              ) : themeMode === 'dark' ? (
-                <Moon className="w-4 h-4 text-emerald-400" />
-              ) : (
-                <Monitor className="w-4 h-4 text-[#5B5CE6]" />
-              )}
-            </button>
-          </div>
-
-          <form onSubmit={handleAdminLogin} className="space-y-4">
-            <div>
-              <label className={`block text-xs font-semibold mb-1.5 ${textMuted}`}>
-                Admin Username
-              </label>
-              <input
-                type="text"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                placeholder="admin"
-                autoComplete="username"
-                required
-                className={`w-full h-11 px-4 rounded-xl border text-sm focus:outline-none focus:border-[#0B996E] ${subSurface} ${textPrimary}`}
-              />
-            </div>
-
-            <div>
-              <label className={`block text-xs font-semibold mb-1.5 ${textMuted}`}>
-                Password
-              </label>
-              <div className="relative">
-                <input
-                  type={showPass ? 'text' : 'password'}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Enter admin password"
-                  autoComplete="current-password"
-                  required
-                  className={`w-full h-11 px-4 pr-11 rounded-xl border text-sm focus:outline-none focus:border-[#0B996E] ${subSurface} ${textPrimary}`}
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowPass((p) => !p)}
-                  className={`absolute right-3.5 top-1/2 -translate-y-1/2 cursor-pointer ${textMuted} hover:text-[#0B996E]`}
+        <header className="w-full max-w-5xl mx-auto flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <XongjogLogo />
+            <div className="leading-tight min-w-0">
+              <div className="flex items-center gap-1.5">
+                <span className="font-bold text-base sm:text-lg tracking-tight text-[#0B996E] truncate">
+                  Xongjog
+                </span>
+                <span
+                  className={`text-[10px] sm:text-[11px] font-semibold px-2 py-0.5 rounded-full shrink-0 ${
+                    isDark
+                      ? 'bg-[#1D2424] text-emerald-300 border border-[#2B3535]'
+                      : 'bg-[#EFECE1] text-[#524B38]'
+                  }`}
                 >
-                  {showPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                </button>
+                  সংযোগ
+                </span>
               </div>
+              <p className={`text-[10px] font-medium truncate ${textMuted}`}>
+                by Geetartha
+              </p>
             </div>
-
-            <button
-              type="submit"
-              disabled={authLoading}
-              className="w-full h-11 rounded-full bg-[#0B996E] hover:bg-[#0EA97A] text-white font-semibold text-sm flex items-center justify-center gap-2 transition disabled:opacity-50 cursor-pointer shadow-md shadow-[#0B996E]/20"
-            >
-              {authLoading ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <Lock className="w-4 h-4" />
-              )}
-              {authLoading ? 'Verifying Credentials...' : 'Sign In to Admin Console'}
-            </button>
-          </form>
-
-          {authError && (
-            <div
-              role="alert"
-              className="mt-4 p-3 rounded-2xl bg-red-500/10 border border-red-500/30 text-red-500 text-xs flex items-start gap-2"
-            >
-              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-              <span>{authError}</span>
-            </div>
-          )}
+          </div>
 
           <div
-            className={`mt-6 pt-4 border-t flex items-center justify-between text-xs ${borderClass} ${textMuted}`}
+            className={`inline-flex items-center p-1 rounded-full border shrink-0 ${
+              isDark
+                ? 'bg-[#151919] border-[#252B2B]'
+                : 'bg-white border-[#E5E5DF] shadow-xs'
+            }`}
+            role="group"
+            aria-label="Theme selector"
           >
-            <a
-              href="/"
-              className="inline-flex items-center gap-1.5 font-semibold text-[#0B996E] hover:underline"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" /> Back to User Portal
-            </a>
-            <span className="font-mono text-[11px]">Metadata Only</span>
+            {(
+              [
+                { id: 'light', label: 'Light', icon: Sun },
+                { id: 'dark', label: 'Dark', icon: Moon },
+                { id: 'system', label: 'System', icon: Monitor }
+              ] as const
+            ).map(({ id, label, icon: Icon }) => {
+              const active = themeMode === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setThemeMode(id)}
+                  className={`px-2.5 sm:px-3 py-1.5 rounded-full text-[11px] font-semibold flex items-center gap-1.5 transition cursor-pointer ${
+                    active
+                      ? isDark
+                        ? 'bg-[#0B996E] text-white'
+                        : 'bg-[#DCFCE7] text-[#065F46]'
+                      : isDark
+                      ? 'text-zinc-400 hover:text-zinc-100'
+                      : 'text-[#64686E] hover:text-[#1B1B1B]'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">{label}</span>
+                </button>
+              );
+            })}
           </div>
-        </div>
+        </header>
+
+        <main className="w-full max-w-[440px] mx-auto my-6 shrink-0">
+          <div
+            className={`w-full rounded-3xl border p-5 sm:p-8 transition-colors ${
+              isDark
+                ? 'bg-[#151919] border-[#252B2B] shadow-2xl shadow-black/40'
+                : 'bg-white border-[#E7E7E1] shadow-[0_8px_30px_rgba(27,27,27,0.05)]'
+            }`}
+          >
+            <div className="text-center mb-5">
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-semibold mb-2 bg-[#0B996E]/15 text-[#0B996E]">
+                <Shield className="w-3.5 h-3.5" /> Zero-Knowledge Control Plane
+              </div>
+              <h1 className="text-xl sm:text-2xl font-bold tracking-tight">
+                Admin Console
+              </h1>
+              <p className={`text-xs mt-1 ${textMuted}`}>
+                Sign in with administrator credentials to monitor metadata and safety reports.
+              </p>
+            </div>
+
+            <form onSubmit={handleAdminLogin} className="space-y-3.5">
+              <div>
+                <label className={`block text-xs font-semibold mb-1 ${isDark ? 'text-zinc-300' : 'text-[#2F3136]'}`}>
+                  Admin Username
+                </label>
+                <input
+                  type="text"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  placeholder="admin"
+                  autoComplete="username"
+                  required
+                  className={`w-full h-11 px-3.5 rounded-xl border text-sm focus:outline-none focus:border-[#0B996E] ${subSurface} ${textPrimary}`}
+                />
+              </div>
+
+              <div>
+                <label className={`block text-xs font-semibold mb-1 ${isDark ? 'text-zinc-300' : 'text-[#2F3136]'}`}>
+                  Password
+                </label>
+                <div className="relative">
+                  <input
+                    type={showPass ? 'text' : 'password'}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Enter admin password"
+                    autoComplete="current-password"
+                    required
+                    className={`w-full h-11 px-3.5 pr-11 rounded-xl border text-sm focus:outline-none focus:border-[#0B996E] ${subSurface} ${textPrimary}`}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPass((p) => !p)}
+                    aria-label="Toggle password visibility"
+                    className={`absolute right-3.5 top-1/2 -translate-y-1/2 cursor-pointer ${textMuted} hover:text-[#0B996E]`}
+                  >
+                    {showPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={authLoading}
+                className={`w-full h-11 rounded-full font-semibold text-sm flex items-center justify-center gap-2 transition disabled:opacity-50 cursor-pointer mt-2 ${
+                  isDark
+                    ? 'bg-[#0B996E] hover:bg-[#0EA97A] text-white'
+                    : 'bg-[#1B1B1B] hover:bg-[#313131] text-white'
+                }`}
+              >
+                {authLoading ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Lock className="w-4 h-4" />
+                )}
+                {authLoading ? 'Verifying Credentials...' : 'Sign In to Admin Console'}
+              </button>
+            </form>
+
+            {authError && (
+              <div
+                role="alert"
+                className={`mt-4 p-3 rounded-xl border text-xs flex items-start gap-2 ${
+                  isDark
+                    ? 'bg-red-950/70 border-red-500/40 text-red-200'
+                    : 'bg-red-50 border-red-200 text-red-700'
+                }`}
+              >
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-500" />
+                <span>{authError}</span>
+              </div>
+            )}
+
+            <div
+              className={`mt-5 pt-4 border-t flex items-center justify-between text-xs ${borderClass} ${textMuted}`}
+            >
+              <a
+                href="/"
+                className="inline-flex items-center gap-1.5 font-semibold text-[#0B996E] hover:underline"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" /> Back to User Portal
+              </a>
+              <span className="font-mono text-[11px]">Metadata Only</span>
+            </div>
+          </div>
+        </main>
+
+        <footer
+          className={`w-full text-center text-[11px] font-medium flex items-center justify-center gap-1.5 pb-2 shrink-0 ${textMuted}`}
+        >
+          <ShieldCheck className="w-3.5 h-3.5 text-[#0B996E] shrink-0" />
+          <span>End-to-end encrypted with RSA-2048 &amp; AES-256-GCM</span>
+        </footer>
       </div>
     );
   }
@@ -683,7 +740,7 @@ export default function AdminPage() {
               <span>Active Connections</span>
               <Radio className="w-4 h-4 text-emerald-500" />
             </div>
-            <p className="text-2xl sm:text-3xl font-bold mt-2 text-[#0B996E]">
+            <p className={`text-2xl sm:text-3xl font-bold mt-2 text-[#0B996E]`}>
               {liveOnlineCount || stats.onlineUsers}
             </p>
           </div>

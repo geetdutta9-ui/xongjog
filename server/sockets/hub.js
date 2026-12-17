@@ -383,10 +383,12 @@ function attachSocketHub(io, app) {
       if (!target || !offer) return;
       const mode = callType === 'video' ? 'video' : 'audio';
       const callerDisplay = from?.displayName || socket.user.displayName || username;
+      const senderRecord = await db.findUser(username);
       const callerInfo = {
         id: username,
         username,
-        displayName: callerDisplay
+        displayName: callerDisplay,
+        avatarData: senderRecord?.avatar_data || null
       };
 
       const targetOnline = isUserOnline(target);

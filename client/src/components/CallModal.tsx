@@ -20,6 +20,7 @@ export interface CallPeer {
   id: string;
   username: string;
   displayName: string;
+  avatarData?: string | null;
 }
 
 export interface CallModalProps {
@@ -154,6 +155,23 @@ function startCallTone(mode: 'incoming' | 'outgoing'): () => void {
       ctx = null;
     }
   };
+}
+
+function renderPeerAvatar(
+  avatarData: string | null | undefined,
+  initial: string,
+  className: string
+) {
+  if (avatarData) {
+    return <img src={avatarData} alt="" className={`${className} object-cover`} />;
+  }
+  return (
+    <div
+      className={`${className} bg-gradient-to-br from-emerald-500 to-teal-700 flex items-center justify-center font-bold text-white`}
+    >
+      {initial}
+    </div>
+  );
 }
 
 export default function CallModal({
@@ -624,11 +642,8 @@ export default function CallModal({
                 playsInline
                 className={`w-full h-full object-contain ${hasRemoteVideo ? 'block' : 'hidden'}`}
               />
-              {!hasRemoteVideo && (
-                <div className="w-14 h-14 rounded-full bg-emerald-600 flex items-center justify-center text-xl font-bold">
-                  {peerInitial}
-                </div>
-              )}
+              {!hasRemoteVideo &&
+                renderPeerAvatar(peer.avatarData, peerInitial, 'w-14 h-14 rounded-full text-xl')}
               <video
                 ref={localVideoRef}
                 autoPlay
@@ -639,9 +654,7 @@ export default function CallModal({
             </>
           ) : (
             <div className="flex flex-col items-center">
-              <div className="w-12 h-12 rounded-full bg-emerald-600 flex items-center justify-center text-lg font-bold mb-1">
-                {peerInitial}
-              </div>
+              {renderPeerAvatar(peer.avatarData, peerInitial, 'w-12 h-12 rounded-full mb-1 text-lg')}
               <span className="text-[11px] font-mono text-emerald-300 font-medium whitespace-nowrap">
                 {statusLabel}
               </span>
@@ -706,9 +719,7 @@ export default function CallModal({
 
       <header className="px-4 sm:px-5 py-3.5 border-b border-slate-800/90 bg-[#0f1626] flex items-center justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
-          <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-emerald-500 to-teal-700 flex items-center justify-center font-bold text-sm text-white shrink-0">
-            {peerInitial}
-          </div>
+          {renderPeerAvatar(peer.avatarData, peerInitial, 'w-9 h-9 rounded-xl text-sm shrink-0')}
           <div className="min-w-0">
             <h2 className="font-bold text-sm sm:text-base leading-tight truncate">
               {peer.displayName || peer.username}
@@ -797,9 +808,11 @@ export default function CallModal({
             />
             {!hasRemoteVideo && (
               <div className="flex flex-col items-center justify-center text-center p-6">
-                <div className="w-24 h-24 rounded-full bg-gradient-to-br from-emerald-500 to-teal-700 flex items-center justify-center text-3xl font-bold text-white shadow-xl mb-3">
-                  {peerInitial}
-                </div>
+                {renderPeerAvatar(
+                  peer.avatarData,
+                  peerInitial,
+                  'w-24 h-24 rounded-full shadow-xl mb-3 text-3xl'
+                )}
                 <div className="text-base font-semibold">
                   {peer.displayName || peer.username}
                 </div>
@@ -819,9 +832,11 @@ export default function CallModal({
           </>
         ) : (
           <div className="flex flex-col items-center justify-center text-center p-8">
-            <div className="w-28 h-28 rounded-full bg-gradient-to-br from-emerald-500 to-teal-700 flex items-center justify-center text-4xl font-bold text-white shadow-2xl ring-4 ring-emerald-500/20 mb-4">
-              {peerInitial}
-            </div>
+            {renderPeerAvatar(
+              peer.avatarData,
+              peerInitial,
+              'w-28 h-28 rounded-full shadow-2xl ring-4 ring-emerald-500/20 mb-4 text-4xl'
+            )}
             <h3 className="text-xl font-bold">{peer.displayName || peer.username}</h3>
             <p className="text-xs font-mono text-slate-400 mt-1">
               @{peer.username} • Voice Call ({statusLabel})

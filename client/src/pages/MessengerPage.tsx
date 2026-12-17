@@ -454,6 +454,8 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
   const [tab, setTab] = useState<SidebarTab>('chats');
   const [chatFilter, setChatFilter] = useState<ChatFilter>('all');
   const [contacts, setContacts] = useState<RichContact[]>([]);
+  const contactsRef = useRef<RichContact[]>([]);
+  contactsRef.current = contacts;
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<RichContact[]>([]);
   const [groups, setGroups] = useState<GroupInfo[]>([]);
@@ -1267,6 +1269,30 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     [messages]
   );
 
+  const mediaByMonth = useMemo(() => {
+    const groupsMap = new Map<string, { label: string; items: DecryptedMessage[] }>();
+    const sorted = [...groupMediaItems].sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
+    for (const item of sorted) {
+      const d = new Date(item.createdAt);
+      const validDate = !Number.isNaN(d.getTime());
+      const key = validDate
+        ? `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
+        : 'unknown';
+      const label = validDate
+        ? d.toLocaleString(undefined, { month: 'long', year: 'numeric' })
+        : 'Earlier';
+      if (!groupsMap.has(key)) groupsMap.set(key, { label, items: [] });
+      groupsMap.get(key)!.items.push(item);
+    }
+    return Array.from(groupsMap.entries()).map(([key, val]) => ({
+      key,
+      label: val.label,
+      items: val.items
+    }));
+  }, [groupMediaItems]);
+
   const getGroupAesKey = useCallback(
     async (group: GroupInfo): Promise<CryptoKey | null> => {
       if (groupAesCacheRef.current[group.id]) {
@@ -1612,6 +1638,9 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
         offer: RTCSessionDescriptionInit;
       }) => {
         const mode = callPayload.callType === 'video' ? 'video' : 'audio';
+        const knownPeer = contactsRef.current.find(
+          (c) => c.username === callPayload.from.username.toLowerCase()
+        );
         addCallLog({
           username: callPayload.from.username,
           displayName: callPayload.from.displayName || callPayload.from.username,
@@ -1620,7 +1649,10 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
         });
         setCallMinimized(false);
         setActiveCall({
-          peer: callPayload.from,
+          peer: {
+            ...callPayload.from,
+            avatarData: callPayload.from.avatarData ?? knownPeer?.avatarData ?? null
+          },
           callType: mode,
           direction: 'incoming',
           incomingOffer: callPayload.offer
@@ -2763,7 +2795,8 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       peer: {
         id: contact.username,
         username: contact.username,
-        displayName: contact.displayName || contact.username
+        displayName: contact.displayName || contact.username,
+        avatarData: contact.avatarData
       },
       callType,
       direction: 'outgoing'
@@ -5694,6 +5727,73 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                     {peerFingerprint || 'Verifying key...'}
                   </div>
 
+                  
+                  {/* SHARED MEDIA & DOCS (Month by Month) */}
+                  <div className={`pt-3 border-t space-y-2.5 ${borderClass}`}>
+                    <div
+                      className={`text-[11px] uppercase tracking-wider font-semibold flex items-center gap-1.5 ${textMuted}`}
+                    >
+                      <ImageIcon className="w-3.5 h-3.5 text-[#0B996E]" />
+                      Shared Media ({groupMediaItems.length})
+                    </div>
+                    {mediaByMonth.length === 0 ? (
+                      <p className={`text-[11px] py-3 text-center ${textMuted}`}>
+                        No shared photos or files yet.
+                      </p>
+                    ) : (
+                      <div className="space-y-3 max-h-64 overflow-y-auto pr-0.5">
+                        {mediaByMonth.map((bucket) => (
+                          <div key={bucket.key} className="space-y-1.5">
+                            <div
+                              className={`text-[10px] font-semibold uppercase tracking-wider ${textMuted}`}
+                            >
+                              {bucket.label} ({bucket.items.length})
+                            </div>
+                            <div className="grid grid-cols-2 gap-2">
+                              {bucket.items.map((item) => {
+                                const isImg = item.fileDataUrl?.startsWith('data:image/');
+                                const isVid = item.fileDataUrl?.startsWith('data:video/');
+                                return isImg ? (
+                                  <a
+                                    key={item.packetId || item.id}
+                                    href={item.fileDataUrl}
+                                    download={item.fileName || 'image'}
+                                    className={`block rounded-xl overflow-hidden border hover:border-[#0B996E] ${subSurface}`}
+                                  >
+                                    <img
+                                      src={item.fileDataUrl}
+                                      alt={item.fileName || 'media'}
+                                      className="w-full h-20 object-cover"
+                                    />
+                                  </a>
+                                ) : isVid ? (
+                                  <video
+                                    key={item.packetId || item.id}
+                                    src={item.fileDataUrl}
+                                    controls
+                                    className="col-span-2 w-full max-h-36 rounded-xl bg-black border border-transparent hover:border-[#0B996E]"
+                                  />
+                                ) : (
+                                  <a
+                                    key={item.packetId || item.id}
+                                    href={item.fileDataUrl}
+                                    download={item.fileName || 'file'}
+                                    className={`col-span-2 p-2 rounded-xl border hover:border-[#0B996E] flex items-center gap-2 text-[11px] text-[#5B5CE6] ${subSurface}`}
+                                  >
+                                    <FileText className="w-3.5 h-3.5 shrink-0" />
+                                    <span className="truncate">
+                                      {item.fileName || 'Attachment'}
+                                    </span>
+                                  </a>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
                   <div className={`pt-3 border-t space-y-2 ${borderClass}`}>
                     {contacts.some((c) => c.username === selectedContact.username) ? (
                       <button
@@ -6113,49 +6213,70 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                   )}
 
                   {groupInfoTab === 'media' && (
-                    <div className="p-4 space-y-3">
-                      <div
-                        className={`text-[11px] uppercase tracking-wider font-semibold ${textMuted}`}
-                      >
-                        Encrypted Media &amp; Docs
-                      </div>
-                      {groupMediaItems.length === 0 ? (
-                        <p className={`text-xs py-8 text-center ${textMuted}`}>
-                          No encrypted photos or files shared in this group yet.
-                        </p>
-                      ) : (
-                        <div className="grid grid-cols-2 gap-2">
-                          {groupMediaItems.map((item) => {
-                            const isImg = item.fileDataUrl?.startsWith('data:image/');
-                            return isImg ? (
-                              <a
-                                key={item.packetId || item.id}
-                                href={item.fileDataUrl}
-                                download={item.fileName || 'image'}
-                                className={`block rounded-xl overflow-hidden border hover:border-[#0B996E] ${subSurface}`}
-                              >
-                                <img
-                                  src={item.fileDataUrl}
-                                  alt={item.fileName || 'media'}
-                                  className="w-full h-24 object-cover"
-                                />
-                              </a>
-                            ) : (
-                              <a
-                                key={item.packetId || item.id}
-                                href={item.fileDataUrl}
-                                download={item.fileName || 'file'}
-                                className={`col-span-2 p-2.5 rounded-xl border hover:border-[#0B996E] flex items-center gap-2 text-xs text-[#5B5CE6] ${subSurface}`}
-                              >
-                                <FileText className="w-4 h-4 shrink-0" />
-                                <span className="truncate">{item.fileName || 'Attachment'}</span>
-                              </a>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-                  )}
+  <div className="space-y-3">
+    <div
+      className={`text-[11px] uppercase tracking-wider font-semibold ${textMuted}`}
+    >
+      Encrypted Media &amp; Docs
+    </div>
+    {mediaByMonth.length === 0 ? (
+      <p className={`text-xs py-6 text-center ${textMuted}`}>
+        No encrypted photos or files shared in this group yet.
+      </p>
+    ) : (
+      <div className="space-y-3 max-h-96 overflow-y-auto pr-0.5">
+        {mediaByMonth.map((bucket) => (
+          <div key={bucket.key} className="space-y-1.5">
+            <div
+              className={`text-[10px] font-semibold uppercase tracking-wider ${textMuted}`}
+            >
+              {bucket.label} ({bucket.items.length})
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              {bucket.items.map((item) => {
+                const isImg = item.fileDataUrl?.startsWith('data:image/');
+                const isVid = item.fileDataUrl?.startsWith('data:video/');
+                return isImg ? (
+                  <a
+                    key={item.packetId || item.id}
+                    href={item.fileDataUrl}
+                    download={item.fileName || 'image'}
+                    className={`block rounded-xl overflow-hidden border hover:border-[#0B996E] ${subSurface}`}
+                  >
+                    <img
+                      src={item.fileDataUrl}
+                      alt={item.fileName || 'media'}
+                      className="w-full h-24 object-cover"
+                    />
+                  </a>
+                ) : isVid ? (
+                  <video
+                    key={item.packetId || item.id}
+                    src={item.fileDataUrl}
+                    controls
+                    className="col-span-2 w-full max-h-40 rounded-xl bg-black border border-transparent hover:border-[#0B996E]"
+                  />
+                ) : (
+                  <a
+                    key={item.packetId || item.id}
+                    href={item.fileDataUrl}
+                    download={item.fileName || 'file'}
+                    className={`col-span-2 p-2.5 rounded-xl border hover:border-[#0B996E] flex items-center gap-2 text-xs text-[#5B5CE6] ${subSurface}`}
+                  >
+                    <FileText className="w-4 h-4 shrink-0" />
+                    <span className="truncate">
+                      {item.fileName || 'Attachment'}
+                    </span>
+                  </a>
+                );
+              })}
+            </div>
+          </div>
+        ))}
+      </div>
+    )}
+  </div>
+)}
 
                   {groupInfoTab === 'settings' && (
                     <>
