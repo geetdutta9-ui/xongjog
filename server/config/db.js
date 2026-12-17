@@ -1,7 +1,8 @@
 /**
-- FILE: server/config/db.js
-- PURPOSE: Normalized PostgreSQL Schema + Query Layer (Neon/Railway Cloud Postgres)
--          with automatic Local In-Memory fallback & Tiered Automated Moderation.
+ * FILE: server/config/db.js
+ * PURPOSE: Normalized PostgreSQL Schema + Query Layer (Neon/Railway Cloud Postgres)
+ *          with automatic Local In-Memory fallback, Tiered Automated Moderation,
+ *          and Notifications / Web Push Subscriptions.
  */
 
 const { Pool } = require('pg');
@@ -23,7 +24,9 @@ const mem = {
   statuses: [],
   reports: [],
   events: [],
-  seq: { user: 1, msg: 1, grp: 1, ch: 1, post: 1, st: 1, rpt: 1, ev: 1 }
+  notifications: [],
+  pushSubscriptions: [],
+  seq: { user: 1, msg: 1, grp: 1, ch: 1, post: 1, st: 1, rpt: 1, ev: 1, notif: 1 }
 };
 
 if (usePostgres) {
@@ -202,6 +205,29 @@ async function initDB() {
         event_type VARCHAR(50) NOT NULL,
         actor VARCHAR(50),
         details TEXT NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+
+      CREATE TABLE IF NOT EXISTS notifications (
+        id SERIAL PRIMARY KEY,
+        username VARCHAR(40) NOT NULL,
+        type VARCHAR(30) NOT NULL,
+        sender VARCHAR(40) NOT NULL,
+        sender_display VARCHAR(80) NOT NULL,
+        title VARCHAR(120) NOT NULL,
+        body TEXT NOT NULL,
+        call_type VARCHAR(16),
+        is_read BOOLEAN NOT NULL DEFAULT FALSE,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(username, id DESC);
+
+      CREATE TABLE IF NOT EXISTS push_subscriptions (
+        id SERIAL PRIMARY KEY,
+        username VARCHAR(40) NOT NULL,
+        endpoint TEXT UNIQUE NOT NULL,
+        p256dh TEXT NOT NULL,
+        auth TEXT NOT NULL,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       );
     `);
@@ -1163,7 +1189,7 @@ async function addChannelPost({ channelId, author, content }) {
   return rows[0];
 }
 
-// --- SECTION 8: Ephemeral Stories & Statuses (Telegram + WhatsApp Hybrid) ---
+// --- SECTION 8: Ephemeral Moments ---
 async function createStatus({
   username,
   displayName,
@@ -1306,9 +1332,6 @@ async function deleteStatus(statusId, ownerUsername) {
 }
 
 // --- SECTION 8B: Tiered Automated Abuse & Safety Reporting ---
-// Rules:
-// - Standard reports (spam, harassment, fake_account, inappropriate): 5+ unique reporters auto-suspend user / lock room.
-// - Critical reports (csam, severe_threat): requires verified message packetId (anti-lie check) and triggers immediate temporary quarantine.
 async function createReport({
   reporterUsername,
   targetType,
@@ -1331,8 +1354,6 @@ async function createReport({
     throw new Error('You cannot report your own account.');
   }
 
-  // Anti-lie cryptographic verification for critical reports:
-  // Verify that the referenced encrypted packet actually exists in DB between reporter & target.
   let evidenceVerified = false;
   if (packetId) {
     const msg = await getMessageByPacketId(String(packetId).trim());
@@ -1414,7 +1435,6 @@ async function createReport({
 
   let autoAction = 'NONE';
 
-  // Tier 1: Critical report with verified message packet -> Immediate temporary quarantine
   if (isCritical && evidenceVerified && type === 'user') {
     await setUserBan(cleanTargetId, true);
     autoAction = 'QUARANTINED_CRITICAL';
@@ -1424,7 +1444,6 @@ async function createReport({
       details: `Auto-quarantined @${cleanTargetId} due to verified critical report (${cleanCategory}, packet ${packetId}).`
     });
   } else if (isCritical && !evidenceVerified) {
-    // Flagged for immediate admin review without auto-banning unverified claim
     autoAction = 'FLAGGED_UNVERIFIED_CRITICAL';
     await logEvent({
       eventType: 'CRITICAL_REPORT_FLAGGED',
@@ -1432,7 +1451,6 @@ async function createReport({
       details: `Critical report on ${type}:${cleanTargetId} (${cleanCategory}) queued for admin review (no packet proof attached).`
     });
   } else if (uniqueCount >= STANDARD_REPORT_THRESHOLD) {
-    // Tier 2: 5+ unique community reports -> Automated suspension / lock
     if (type === 'user') {
       await setUserBan(cleanTargetId, true);
       autoAction = 'AUTO_SUSPENDED_5_REPORTS';
@@ -1524,7 +1542,6 @@ async function resolveReport(reportId, { action, adminUsername }) {
   if (!targetReport) return null;
 
   if (action === 'dismiss_false') {
-    // False report: mark dismissed, restore accused user if quarantined, and strike false reporter
     if (!usePostgres) {
       mem.reports.forEach((r) => {
         if (
@@ -1546,7 +1563,6 @@ async function resolveReport(reportId, { action, adminUsername }) {
       await setUserBan(targetReport.target_id, false);
     }
 
-    // Strike or suspend false critical reporter
     if (['csam', 'severe_threat'].includes(targetReport.category)) {
       await setUserBan(targetReport.reporter_username, true);
       await logEvent({
@@ -1658,6 +1674,112 @@ async function getAdminTelemetry() {
   };
 }
 
+// --- SECTION 10: Notifications & Web Push Subscriptions ---
+async function savePushSubscription(username, sub) {
+  const cleanUser = String(username || '').trim().toLowerCase();
+  if (!cleanUser || !sub?.endpoint || !sub?.keys?.p256dh || !sub?.keys?.auth) return;
+
+  if (!usePostgres) {
+    mem.pushSubscriptions = mem.pushSubscriptions.filter((s) => s.endpoint !== sub.endpoint);
+    mem.pushSubscriptions.push({
+      username: cleanUser,
+      endpoint: sub.endpoint,
+      p256dh: sub.keys.p256dh,
+      auth: sub.keys.auth
+    });
+    return;
+  }
+
+  await pool.query(
+    `INSERT INTO push_subscriptions (username, endpoint, p256dh, auth)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT (endpoint) DO UPDATE
+     SET username = EXCLUDED.username, p256dh = EXCLUDED.p256dh, auth = EXCLUDED.auth`,
+    [cleanUser, sub.endpoint, sub.keys.p256dh, sub.keys.auth]
+  );
+}
+
+async function getPushSubscriptions(username) {
+  const cleanUser = String(username || '').trim().toLowerCase();
+  if (!usePostgres) {
+    return mem.pushSubscriptions.filter((s) => s.username === cleanUser);
+  }
+  const { rows } = await pool.query(
+    'SELECT endpoint, p256dh, auth FROM push_subscriptions WHERE username = $1',
+    [cleanUser]
+  );
+  return rows;
+}
+
+async function deletePushSubscription(endpoint) {
+  if (!usePostgres) {
+    mem.pushSubscriptions = mem.pushSubscriptions.filter((s) => s.endpoint !== endpoint);
+    return;
+  }
+  await pool.query('DELETE FROM push_subscriptions WHERE endpoint = $1', [endpoint]);
+}
+
+async function createNotification({ username, type, sender, senderDisplay, title, body, callType = null }) {
+  const cleanUser = String(username || '').trim().toLowerCase();
+  if (!usePostgres) {
+    const rec = {
+      id: mem.seq.notif++,
+      username: cleanUser,
+      type,
+      sender,
+      sender_display: senderDisplay || sender,
+      title,
+      body,
+      call_type: callType,
+      is_read: false,
+      created_at: new Date().toISOString()
+    };
+    mem.notifications.unshift(rec);
+    return rec;
+  }
+  const { rows } = await pool.query(
+    `INSERT INTO notifications (username, type, sender, sender_display, title, body, call_type)
+     VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+    [cleanUser, type, sender, senderDisplay || sender, title, body, callType]
+  );
+  return rows[0];
+}
+
+async function getNotifications(username, limit = 40) {
+  const cleanUser = String(username || '').trim().toLowerCase();
+  if (!usePostgres) {
+    return mem.notifications.filter((n) => n.username === cleanUser).slice(0, limit);
+  }
+  const { rows } = await pool.query(
+    'SELECT * FROM notifications WHERE username = $1 ORDER BY id DESC LIMIT $2',
+    [cleanUser, limit]
+  );
+  return rows;
+}
+
+async function markAllNotificationsRead(username) {
+  const cleanUser = String(username || '').trim().toLowerCase();
+  if (!usePostgres) {
+    mem.notifications.forEach((n) => {
+      if (n.username === cleanUser) n.is_read = true;
+    });
+    return;
+  }
+  await pool.query('UPDATE notifications SET is_read = TRUE WHERE username = $1', [cleanUser]);
+}
+
+async function deleteNotification(id, username) {
+  const nid = Number(id);
+  const cleanUser = String(username || '').trim().toLowerCase();
+  if (!usePostgres) {
+    mem.notifications = mem.notifications.filter(
+      (n) => !(n.id === nid && n.username === cleanUser)
+    );
+    return;
+  }
+  await pool.query('DELETE FROM notifications WHERE id = $1 AND username = $2', [nid, cleanUser]);
+}
+
 module.exports = {
   MAX_GROUP_MEMBERS,
   STANDARD_REPORT_THRESHOLD,
@@ -1709,5 +1831,12 @@ module.exports = {
   getReportsForAdmin,
   resolveReport,
   logEvent,
-  getAdminTelemetry
+  getAdminTelemetry,
+  savePushSubscription,
+  getPushSubscriptions,
+  deletePushSubscription,
+  createNotification,
+  getNotifications,
+  markAllNotificationsRead,
+  deleteNotification
 };

@@ -1,14 +1,15 @@
 /**
-- FILE: server/sockets/hub.js
-- PURPOSE: Real-Time WebSocket Hub — E2EE Direct & Group Messaging,
--          Real-Time Emoji Reactions, 1-on-1 WebRTC Calling,
--          Unlimited WhatsApp-Style Group Voice Chat, 6-Person Mesh Video Conferences,
--          Public & Private Passkey Rooms, and Admin MITM Sniffer.
+ * FILE: server/sockets/hub.js
+ * PURPOSE: Real-Time WebSocket Hub — E2EE Direct & Group Messaging,
+ *          Real-Time Emoji Reactions, 1-on-1 WebRTC Calling + Offline Push Alerts,
+ *          Persistent Screenshot Security Notifications, Unlimited Group Voice Chat,
+ *          6-Person Mesh Video Conferences, Public & Private Passkey Rooms, and Admin MITM Sniffer.
  */
 
 const crypto = require('crypto');
 const db = require('../config/db');
 const { verifyToken } = require('../middleware/auth');
+const { sendPushToUser } = require('../utils/push');
 
 const MAX_VIDEO_CONFERENCE_PEERS = 6;
 
@@ -210,6 +211,16 @@ function attachSocketHub(io, app) {
       await db.addContact(frame.sender, frame.receiver);
       io.to(`user:${frame.receiver}`).emit('encrypted_message', outbound);
       io.to(`user:${frame.sender}`).emit('message_persisted', outbound);
+
+      // Push notification for offline/background direct message
+      if (!isUserOnline(frame.receiver)) {
+        sendPushToUser(frame.receiver, {
+          title: 'New Encrypted Message',
+          body: `@${frame.sender} sent you an encrypted message on Xongjog`,
+          tag: `msg-${frame.sender}`,
+          url: '/'
+        }).catch(() => {});
+      }
     }
   }
 
@@ -334,46 +345,80 @@ function attachSocketHub(io, app) {
       });
     });
 
-    // --- Event B2: Screenshot Alert ---
+    // --- Event B2: Screenshot Alert (Saved Permanently in Notifications) ---
     socket.on('screenshot_alert', async ({ chatType, target, action }) => {
       if (!target) return;
-      const alertPayload = {
-        from: username,
-        chatType: chatType === 'group' ? 'group' : 'direct',
-        target: String(target).toLowerCase(),
-        action: action || 'took a screenshot',
-        timestamp: new Date().toISOString()
-      };
+      const cleanAction = action || 'took a screenshot';
+      const actorDisplay = socket.user.displayName || username;
 
-      if (chatType === 'group') {
-        const members = await db.getGroupMemberUsernames(Number(target));
-        members.forEach((uname) => {
-          const cleanMember = String(uname).toLowerCase();
-          if (cleanMember !== username) {
-            io.to(`user:${cleanMember}`).emit('screenshot_alert', alertPayload);
-          }
+      const recipients =
+        chatType === 'group'
+          ? (await db.getGroupMemberUsernames(Number(target)))
+              .map((u) => String(u).toLowerCase())
+              .filter((u) => u !== username)
+          : [String(target).toLowerCase()].filter((u) => u !== username);
+
+      for (const recipient of recipients) {
+        const savedNotif = await db.createNotification({
+          username: recipient,
+          type: 'screenshot_alert',
+          sender: username,
+          senderDisplay: actorDisplay,
+          title: 'Screenshot Security Alert',
+          body: `@${username} ${cleanAction}!`
         });
-      } else {
-        io.to(`user:${String(target).toLowerCase()}`).emit('screenshot_alert', alertPayload);
+
+        io.to(`user:${recipient}`).emit('notification:new', savedNotif);
+
+        sendPushToUser(recipient, {
+          title: 'Xongjog Security Alert',
+          body: `@${username} ${cleanAction}!`,
+          tag: `ss-${username}`,
+          url: '/'
+        }).catch(() => {});
       }
     });
 
-    // --- Event C: 1-on-1 Direct Call Signaling ---
-    socket.on('call:offer', ({ to, from, callType, offer }) => {
+    // --- Event C: 1-on-1 Direct Call Signaling + Offline/Background Notifications ---
+    socket.on('call:offer', async ({ to, from, callType, offer }) => {
       const target = String(to || '').trim().toLowerCase();
       if (!target || !offer) return;
       const mode = callType === 'video' ? 'video' : 'audio';
+      const callerDisplay = from?.displayName || socket.user.displayName || username;
       const callerInfo = {
         id: username,
         username,
-        displayName: from?.displayName || socket.user.displayName || username
+        displayName: callerDisplay
       };
 
-      io.to(`user:${target}`).emit('call:offer', {
-        from: callerInfo,
-        callType: mode,
-        offer
-      });
+      const targetOnline = isUserOnline(target);
+
+      // Always send OS-level Web Push (reaches user even in another app or background)
+      sendPushToUser(target, {
+        title: `Incoming ${mode === 'video' ? 'Video' : 'Voice'} Call`,
+        body: `${callerDisplay} (@${username}) is calling you on Xongjog`,
+        tag: `call-${username}`,
+        url: '/'
+      }).catch(() => {});
+
+      if (!targetOnline) {
+        await db.createNotification({
+          username: target,
+          type: 'missed_call',
+          sender: username,
+          senderDisplay: callerDisplay,
+          title: `Missed ${mode === 'video' ? 'Video' : 'Voice'} Call`,
+          body: `${callerDisplay} tried calling you while you were offline.`,
+          callType: mode
+        });
+        socket.emit('call:peer_offline', { to: target });
+      } else {
+        io.to(`user:${target}`).emit('call:offer', {
+          from: callerInfo,
+          callType: mode,
+          offer
+        });
+      }
 
       emitSniffer({
         type: 'WEBRTC_SIGNAL',

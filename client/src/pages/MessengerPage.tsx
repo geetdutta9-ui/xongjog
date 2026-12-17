@@ -54,8 +54,13 @@ import {
   Star,
   Flame,
   Clock,
-  Download
+  Download,
+  Bell,
+  PhoneIncoming,
+  PhoneOutgoing,
+  PhoneMissed
 } from 'lucide-react';
+
 import {
   encryptDirectPayload,
   decryptDirectPayload,
@@ -101,7 +106,15 @@ interface MessengerPageProps {
   onLogout: () => void;
 }
 
-type SidebarTab = 'chats' | 'groups' | 'rooms' | 'calls' | 'statuses' | 'ai' | 'profile';
+type SidebarTab =
+  | 'chats'
+  | 'groups'
+  | 'rooms'
+  | 'calls'
+  | 'statuses'
+  | 'ai'
+  | 'profile'
+  | 'notifications';
 type ChatFilter = 'all' | 'unread' | 'online';
 type GroupInfoTab = 'members' | 'media' | 'settings';
 type ThemeMode = 'light' | 'dark' | 'system';
@@ -206,6 +219,27 @@ interface ActiveViewOnceSession {
   meta: ViewOnceMeta;
   remainingSec: number;
   blurred: boolean;
+}
+
+interface NotificationItem {
+  id: number;
+  type: string;
+  sender: string;
+  sender_display: string;
+  title: string;
+  body: string;
+  call_type?: 'audio' | 'video' | null;
+  is_read: boolean;
+  created_at: string;
+}
+
+interface CallLogItem {
+  id: string;
+  username: string;
+  displayName: string;
+  callType: 'audio' | 'video';
+  direction: 'incoming' | 'outgoing' | 'missed';
+  timestamp: string;
 }
 
 const THEME_STORAGE_KEY = 'xongjog_theme';
@@ -509,7 +543,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       return [];
     }
   });
-  const [screenshotNotice, setScreenshotNotice] = useState<string | null>(null);
 
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [selectionMode, setSelectionMode] = useState(false);
@@ -554,6 +587,119 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     }),
     [token]
   );
+
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const callLogsStorageKey = `xongjog_call_logs_${user.username}`;
+  const [callLogs, setCallLogs] = useState<CallLogItem[]>(() => {
+    try {
+      const raw = localStorage.getItem(callLogsStorageKey);
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const addCallLog = useCallback(
+    (entry: Omit<CallLogItem, 'id' | 'timestamp'>) => {
+      setCallLogs((prev) => {
+        const next: CallLogItem[] = [
+          {
+            ...entry,
+            id: `cl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            timestamp: new Date().toISOString()
+          },
+          ...prev
+        ].slice(0, 60);
+        try {
+          localStorage.setItem(callLogsStorageKey, JSON.stringify(next));
+        } catch {
+          // Ignore
+        }
+        return next;
+      });
+    },
+    [callLogsStorageKey]
+  );
+
+  const deleteCallLog = (id: string) => {
+    setCallLogs((prev) => {
+      const next = prev.filter((item) => item.id !== id);
+      try {
+        localStorage.setItem(callLogsStorageKey, JSON.stringify(next));
+      } catch {
+        // Ignore
+      }
+      return next;
+    });
+  };
+
+  const clearAllCallLogs = () => {
+    setCallLogs([]);
+    try {
+      localStorage.removeItem(callLogsStorageKey);
+    } catch {
+      // Ignore
+    }
+  };
+
+  const unreadNotifCount = useMemo(
+    () => notifications.filter((n) => !n.is_read).length,
+    [notifications]
+  );
+
+  const loadNotifications = useCallback(async () => {
+    try {
+      const res = await fetch('/api/notifications', {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setNotifications(Array.isArray(data.notifications) ? data.notifications : []);
+      }
+    } catch {
+      // Ignore
+    }
+  }, [token]);
+
+  useEffect(() => {
+    loadNotifications();
+    if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
+
+    const setupPush = async () => {
+      try {
+        const reg = await navigator.serviceWorker.register('/sw.js');
+        const perm = await Notification.requestPermission();
+        if (perm !== 'granted') return;
+
+        const keyRes = await fetch('/api/notifications/vapid-public-key');
+        const { publicKey } = await keyRes.json();
+        if (!publicKey) return;
+
+        const padding = '='.repeat((4 - (publicKey.length % 4)) % 4);
+        const base64 = (publicKey + padding).replace(/-/g, '+').replace(/_/g, '/');
+        const raw = window.atob(base64);
+        const applicationServerKey = new Uint8Array(raw.length);
+        for (let i = 0; i < raw.length; i++) applicationServerKey[i] = raw.charCodeAt(i);
+
+        let sub = await reg.pushManager.getSubscription();
+        if (!sub) {
+          sub = await reg.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey
+          });
+        }
+
+        await fetch('/api/notifications/subscribe', {
+          method: 'POST',
+          headers: authHeaders(),
+          body: JSON.stringify({ subscription: sub })
+        });
+      } catch {
+        // Ignore if push is unsupported
+      }
+    };
+    setupPush();
+  }, [authHeaders, loadNotifications]);
 
   const stopTypingNow = useCallback(() => {
     if (typingIdleTimerRef.current) {
@@ -1417,15 +1563,14 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       setSelectedPacketIds((prev) => prev.filter((id) => id !== packetId));
     });
 
-    socket.on(
-      'screenshot_alert',
-      ({ from, action }: { from: string; action: string }) => {
-        setScreenshotNotice(`@${from} ${action}!`);
-        if (document.hidden) {
-          showBrowserNotification('Xongjog Security Alert', `@${from} ${action}!`, true);
-        }
+    socket.on('notification:new', (notif: NotificationItem) => {
+      setNotifications((prev) =>
+        prev.some((n) => n.id === notif.id) ? prev : [notif, ...prev]
+      );
+      if (document.hidden) {
+        showBrowserNotification(notif.title, notif.body, true);
       }
-    );
+    });
 
     socket.on(
       'presence_update',
@@ -1461,26 +1606,36 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
 
     socket.on(
       'call:offer',
-      (payload: {
+      (callPayload: {
         from: CallPeer;
         callType?: 'audio' | 'video';
         offer: RTCSessionDescriptionInit;
       }) => {
-        const mode = payload.callType === 'video' ? 'video' : 'audio';
+        const mode = callPayload.callType === 'video' ? 'video' : 'audio';
+        addCallLog({
+          username: callPayload.from.username,
+          displayName: callPayload.from.displayName || callPayload.from.username,
+          callType: mode,
+          direction: 'incoming'
+        });
         setCallMinimized(false);
         setActiveCall({
-          peer: payload.from,
+          peer: callPayload.from,
           callType: mode,
           direction: 'incoming',
-          incomingOffer: payload.offer
+          incomingOffer: callPayload.offer
         });
         showBrowserNotification(
           `Incoming Xongjog ${mode === 'video' ? 'Video' : 'Voice'} Call`,
-          `${payload.from.displayName || payload.from.username} is calling you. Click to answer.`,
+          `${callPayload.from.displayName || callPayload.from.username} is calling you. Click to answer.`,
           true
         );
       }
     );
+
+    socket.on('call:peer_offline', ({ to }: { to: string }) => {
+      setInfoToast(`@${to} is currently offline — a missed call notification was sent.`);
+    });
 
     socket.on('room:list', (list: LiveRoomSummary[]) => {
       const arr = Array.isArray(list) ? list : [];
@@ -1576,6 +1731,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       socket.disconnect();
     };
   }, [
+    addCallLog,
     token,
     user.username,
     onLogout,
@@ -2596,6 +2752,12 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
   }
 
   const startCallWithPeer = (contact: RichContact, callType: 'audio' | 'video') => {
+    addCallLog({
+      username: contact.username,
+      displayName: contact.displayName || contact.username,
+      callType,
+      direction: 'outgoing'
+    });
     setCallMinimized(false);
     setActiveCall({
       peer: {
@@ -2837,9 +2999,9 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
         } w-full md:w-[350px] lg:w-[375px] md:rounded-2xl border-b md:border flex-col overflow-hidden shrink-0 shadow-[0_2px_16px_rgba(27,27,27,0.04)] ${cardSurface}`}
       >
         <div
-          className={`h-16 px-4 border-b flex items-center justify-between gap-2 shrink-0 ${borderClass}`}
+          className={`h-16 px-3.5 border-b flex items-center justify-between gap-2 shrink-0 ${borderClass}`}
         >
-          <div className="flex items-center gap-2.5 min-w-0">
+          <div className="flex items-center gap-2 min-w-0">
             <XongjogLogo />
             <div className="min-w-0">
               <div className="flex items-center gap-1.5">
@@ -2860,12 +3022,46 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={async () => {
+                const opening = tab !== 'notifications';
+                setTab(opening ? 'notifications' : 'chats');
+                if (opening) {
+                  await loadNotifications();
+                  if (unreadNotifCount > 0) {
+                    await fetch('/api/notifications/read-all', {
+                      method: 'POST',
+                      headers: authHeaders()
+                    }).catch(() => {});
+                    setNotifications((prev) => prev.map((n) => ({ ...n, is_read: true })));
+                  }
+                }
+              }}
+              title="Notifications"
+              className={`relative w-8 h-8 rounded-full border flex items-center justify-center transition cursor-pointer ${
+                tab === 'notifications'
+                  ? 'border-[#0B996E] ring-2 ring-[#0B996E]/25 bg-[#DCFCE7] text-[#065F46]'
+                  : iconBtn
+              }`}
+            >
+              <Bell className="w-4 h-4" />
+              {unreadNotifCount > 0 && (
+                <span
+                  aria-label="Unread notifications"
+                  className={`absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-[#0B996E] animate-pulse shadow-[0_0_8px_#0B996E] ring-2 ${
+                    isDark ? 'ring-[#151919]' : 'ring-white'
+                  }`}
+                />
+              )}
+            </button>
+
             <button
               type="button"
               onClick={cycleTheme}
               title={`Theme: ${themeMode.toUpperCase()} (click to switch)`}
-              className={`w-9 h-9 rounded-full border flex items-center justify-center transition cursor-pointer ${iconBtn}`}
+              className={`w-8 h-8 rounded-full border flex items-center justify-center transition cursor-pointer ${iconBtn}`}
             >
               {themeMode === 'light' ? (
                 <Sun className="w-4 h-4 text-amber-500" />
@@ -2875,11 +3071,12 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                 <Monitor className="w-4 h-4 text-[#5B5CE6]" />
               )}
             </button>
+
             <button
               type="button"
               onClick={() => setTab(tab === 'profile' ? 'chats' : 'profile')}
               title="Your Profile"
-              className={`w-9 h-9 rounded-full overflow-hidden border transition flex items-center justify-center text-xs font-bold cursor-pointer ${
+              className={`w-8 h-8 rounded-full overflow-hidden border transition flex items-center justify-center text-xs font-bold cursor-pointer ${
                 tab === 'profile'
                   ? 'border-[#0B996E] ring-2 ring-[#0B996E]/25 bg-[#DCFCE7] text-[#065F46]'
                   : isDark
@@ -2897,11 +3094,12 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                 profile.displayName.charAt(0).toUpperCase()
               )}
             </button>
+
             <button
               type="button"
               onClick={onLogout}
               title="Lock Vault & Sign Out"
-              className={`w-9 h-9 rounded-full border hover:bg-red-500/10 hover:border-red-400/50 hover:text-red-500 flex items-center justify-center transition cursor-pointer ${iconBtn}`}
+              className={`w-8 h-8 rounded-full border hover:bg-red-500/10 hover:border-red-400/50 hover:text-red-500 flex items-center justify-center transition cursor-pointer ${iconBtn}`}
             >
               <LogOut className="w-4 h-4" />
             </button>
@@ -2909,7 +3107,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
         </div>
 
         {/* 6-Tab Switcher */}
-        {tab !== 'profile' && (
+        {tab !== 'profile' && tab !== 'notifications' && (
           <div className="px-3 pt-3 pb-2 shrink-0">
             <div className="grid grid-cols-3 gap-2">
               {(
@@ -2956,8 +3154,111 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
           </div>
         )}
 
-        {/* PROFILE PANEL */}
-        {tab === 'profile' ? (
+        {/* NOTIFICATIONS PANEL / PROFILE PANEL / MAIN TABS */}
+        {tab === 'notifications' ? (
+          <div className="flex-1 flex flex-col overflow-hidden">
+            <div className={`px-4 py-3 border-b flex items-center justify-between gap-2 ${borderClass}`}>
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setTab('chats')}
+                  className={`p-1.5 rounded-full hover:bg-black/5 cursor-pointer ${textMuted}`}
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                </button>
+                <span className="text-sm font-semibold flex items-center gap-1.5">
+                  <Bell className="w-4 h-4 text-[#0B996E]" /> Notifications
+                </span>
+              </div>
+
+              {notifications.length > 0 && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setNotifications([]);
+                    await fetch('/api/notifications/clear-all', {
+                      method: 'DELETE',
+                      headers: authHeaders()
+                    }).catch(() => {});
+                  }}
+                  className="text-[11px] font-semibold text-red-500 hover:underline cursor-pointer"
+                >
+                  Clear all
+                </button>
+              )}
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-3 space-y-2">
+              {notifications.length === 0 ? (
+                <p className={`text-center py-12 text-xs ${textMuted}`}>
+                  No notifications yet.
+                </p>
+              ) : (
+                notifications.map((n) => (
+                  <div
+                    key={n.id}
+                    className={`p-3 rounded-2xl border flex items-start justify-between gap-2.5 ${
+                      n.type === 'screenshot_alert'
+                        ? 'border-amber-500/40 bg-amber-500/10'
+                        : subSurface
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className={`text-xs font-bold flex items-center gap-1.5 ${textPrimary}`}>
+                        {n.type === 'screenshot_alert' && (
+                          <Camera className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                        )}
+                        <span className="truncate">{n.title}</span>
+                      </div>
+                      <div className={`text-[11px] mt-0.5 ${textMuted}`}>{n.body}</div>
+                      <div className={`text-[10px] font-mono mt-1 ${textMuted}`}>
+                        {new Date(n.created_at).toLocaleString()}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      {n.type === 'missed_call' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const found = contacts.find((c) => c.username === n.sender) || {
+                              username: n.sender,
+                              displayName: n.sender_display,
+                              online: false,
+                              rsaEncPub: '',
+                              rsaSignPub: ''
+                            };
+                            startCallWithPeer(
+                              found as RichContact,
+                              n.call_type === 'video' ? 'video' : 'audio'
+                            );
+                          }}
+                          className="px-2.5 py-1 rounded-full bg-[#0B996E] hover:bg-[#087F5B] text-white text-[10px] font-semibold cursor-pointer"
+                        >
+                          Call
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          setNotifications((prev) => prev.filter((item) => item.id !== n.id));
+                          await fetch(`/api/notifications/${n.id}`, {
+                            method: 'DELETE',
+                            headers: authHeaders()
+                          }).catch(() => {});
+                        }}
+                        title="Dismiss"
+                        className={`p-1 rounded-full hover:bg-red-500/15 hover:text-red-500 cursor-pointer transition ${textMuted}`}
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        ) : tab === 'profile' ? (
           <div className="flex-1 flex flex-col overflow-y-auto">
             <div className={`px-4 py-3 border-b flex items-center gap-3 ${borderClass}`}>
               <button
@@ -3768,6 +4069,123 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                     </div>
                   )}
 
+                  {/* RECENT CALLS HISTORY */}
+                  <div className="space-y-1.5">
+                    <div className="px-2 flex items-center justify-between">
+                      <span
+                        className={`text-[10px] uppercase tracking-wider font-semibold ${textMuted}`}
+                      >
+                        Recent Calls ({callLogs.length})
+                      </span>
+                      {callLogs.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={clearAllCallLogs}
+                          className="text-[10px] font-semibold text-red-500 hover:underline cursor-pointer"
+                        >
+                          Clear all
+                        </button>
+                      )}
+                    </div>
+
+                    {callLogs.length === 0 ? (
+                      <p className={`px-3 py-4 text-center text-xs ${textMuted}`}>
+                        No recent calls yet.
+                      </p>
+                    ) : (
+                      callLogs.map((log) => {
+                        const isMissed = log.direction === 'missed';
+                        const contactMatch = contacts.find((c) => c.username === log.username);
+                        return (
+                          <div
+                            key={log.id}
+                            className={`p-2.5 rounded-xl border flex items-center justify-between gap-2 ${subSurface}`}
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <div
+                                className={`w-9 h-9 rounded-full overflow-hidden flex items-center justify-center font-bold text-xs shrink-0 ${
+                                  isDark
+                                    ? 'bg-[#1F2626] text-zinc-200'
+                                    : 'bg-[#EFECE1] text-[#3B382D]'
+                                }`}
+                              >
+                                {contactMatch?.avatarData ? (
+                                  <img
+                                    src={contactMatch.avatarData}
+                                    alt=""
+                                    className="w-full h-full object-cover"
+                                  />
+                                ) : (
+                                  (log.displayName || log.username).charAt(0).toUpperCase()
+                                )}
+                              </div>
+                              <div className="min-w-0">
+                                <div
+                                  className={`font-semibold text-xs truncate ${
+                                    isMissed ? 'text-red-500' : textPrimary
+                                  }`}
+                                >
+                                  {log.displayName || log.username}
+                                </div>
+                                <div
+                                  className={`text-[10px] flex items-center gap-1 mt-0.5 ${textMuted}`}
+                                >
+                                  {log.direction === 'missed' ? (
+                                    <PhoneMissed className="w-3 h-3 text-red-500 shrink-0" />
+                                  ) : log.direction === 'incoming' ? (
+                                    <PhoneIncoming className="w-3 h-3 text-[#0B996E] shrink-0" />
+                                  ) : (
+                                    <PhoneOutgoing className="w-3 h-3 text-[#0B996E] shrink-0" />
+                                  )}
+                                  <span className="truncate">
+                                    {new Date(log.timestamp).toLocaleString([], {
+                                      day: 'numeric',
+                                      month: 'short',
+                                      hour: '2-digit',
+                                      minute: '2-digit'
+                                    })}
+                                  </span>
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const target = contactMatch || {
+                                    username: log.username,
+                                    displayName: log.displayName,
+                                    online: false,
+                                    rsaEncPub: '',
+                                    rsaSignPub: ''
+                                  };
+                                  startCallWithPeer(target as RichContact, log.callType);
+                                }}
+                                title={`Call back (${log.callType})`}
+                                className={`w-8 h-8 rounded-full border flex items-center justify-center cursor-pointer ${iconBtn}`}
+                              >
+                                {log.callType === 'video' ? (
+                                  <Video className="w-3.5 h-3.5 text-[#0B996E]" />
+                                ) : (
+                                  <Phone className="w-3.5 h-3.5 text-[#0B996E]" />
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => deleteCallLog(log.id)}
+                                title="Delete call log"
+                                className={`w-7 h-7 rounded-full hover:bg-red-500/15 hover:text-red-500 flex items-center justify-center cursor-pointer ${textMuted}`}
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+
                   <div className="space-y-1.5">
                     <div
                       className={`px-2 text-[10px] uppercase tracking-wider font-semibold ${textMuted}`}
@@ -3924,21 +4342,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
           onClearOutgoing={() => setOutgoingP2P(null)}
           onNotify={(m) => setInfoToast(m)}
         />
-
-        {screenshotNotice && (
-          <div className="px-4 py-2.5 bg-amber-50 border-b border-amber-200 text-amber-900 text-xs font-semibold flex items-center justify-between">
-            <span className="flex items-center gap-2">
-              <Camera className="w-4 h-4 text-amber-600" /> Security Alert: {screenshotNotice}
-            </span>
-            <button
-              type="button"
-              onClick={() => setScreenshotNotice(null)}
-              className="hover:opacity-75 cursor-pointer"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-        )}
 
         {infoToast && (
           <div className="px-4 py-2.5 bg-[#ECFDF5] border-b border-[#A7F3D0] text-[#065F46] text-xs font-medium flex items-center justify-between">
@@ -4447,7 +4850,10 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                             <span className="text-[#0B996E] font-semibold">typing...</span>
                           ) : selectedContact.online ? (
                             <span className="text-[#0B996E] font-medium">
-                              Online{selectedContact.bio ? ` • ${selectedContact.bio}` : ' • RSA-2048 Verified'}
+                              Online
+                              {selectedContact.bio
+                                ? ` • ${selectedContact.bio}`
+                                : ' • RSA-2048 Verified'}
                             </span>
                           ) : (
                             selectedContact.bio || `@${selectedContact.username} • Offline E2EE`
@@ -4658,7 +5064,8 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                   >
                     <Lock className="w-3 h-3 text-[#0B996E] shrink-0" />
                     <span>
-                      Zero-Knowledge Session • Right-click or tap ⋮ on any message to react, reply, forward, or translate
+                      Zero-Knowledge Session • Right-click or tap ⋮ on any message to react, reply,
+                      forward, or translate
                     </span>
                   </div>
                 </div>
@@ -5010,7 +5417,9 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                                     <Languages className="w-3 h-3" />
                                     {tr.loading
                                       ? `Translating to ${tr.targetLang}...`
-                                      : `${tr.detectedLang ? `${tr.detectedLang} → ` : ''}${tr.targetLang} • Private`}
+                                      : `${
+                                          tr.detectedLang ? `${tr.detectedLang} → ` : ''
+                                        }${tr.targetLang} • Private`}
                                   </span>
                                   {!tr.loading && (
                                     <button
@@ -5310,7 +5719,9 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                         openReportModal({
                           targetType: 'user',
                           targetId: selectedContact.username,
-                          targetLabel: `${selectedContact.displayName || selectedContact.username} (@${selectedContact.username})`
+                          targetLabel: `${
+                            selectedContact.displayName || selectedContact.username
+                          } (@${selectedContact.username})`
                         })
                       }
                       className="w-full py-2.5 rounded-full border border-amber-500/30 bg-amber-500/10 hover:bg-amber-600 text-amber-600 hover:text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition"
@@ -5965,7 +6376,8 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                     {
                       id: 'calls',
                       label: 'Calls',
-                      meta: liveConferences.length > 0 ? `${liveConferences.length} live` : 'Up to 50',
+                      meta:
+                        liveConferences.length > 0 ? `${liveConferences.length} live` : 'Up to 50',
                       icon: PhoneCall,
                       accent: 'text-[#0B996E]'
                     },
@@ -6988,7 +7400,9 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
             >
               {groupActionBusy
                 ? 'Generating Group Keys...'
-                : `Create Group${pickedMembers.length > 0 ? ` (${pickedMembers.length + 1} members)` : ''}`}
+                : `Create Group${
+                    pickedMembers.length > 0 ? ` (${pickedMembers.length + 1} members)` : ''
+                  }`}
             </button>
           </form>
         </div>

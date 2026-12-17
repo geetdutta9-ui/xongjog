@@ -1,7 +1,7 @@
 /**
-- FILE: server/index.js
-- PURPOSE: Main Server Entry Point — Express REST API, Socket.IO Hub,
--          Cloud PostgreSQL Initialization & Production React Static Serving.
+ * FILE: server/index.js
+ * PURPOSE: Main Server Entry Point — Express REST API, Socket.IO Hub,
+ *          Web Push Notifications, Cloud PostgreSQL & Production React Static Serving.
  */
 
 const path = require('path');
@@ -18,6 +18,7 @@ const authRoutes = require('./routes/auth');
 const socialRoutes = require('./routes/social');
 const aiRoutes = require('./routes/ai');
 const adminRoutes = require('./routes/admin');
+const notificationRoutes = require('./routes/notifications');
 const attachSocketHub = require('./sockets/hub');
 
 const app = express();
@@ -37,11 +38,12 @@ app.use('/api/auth', authRoutes);
 app.use('/api/social', socialRoutes);
 app.use('/api/ai', aiRoutes);
 app.use('/api/admin', adminRoutes);
+app.use('/api/notifications', notificationRoutes);
 
 app.get('/api/health', (_req, res) => {
   res.json({
     status: 'ok',
-    service: 'CipherWire Pro Backend',
+    service: 'Xongjog Backend',
     timestamp: new Date().toISOString()
   });
 });
@@ -54,7 +56,6 @@ const clientDist = path.join(__dirname, '..', 'client', 'dist');
 if (fs.existsSync(clientDist)) {
   app.use(express.static(clientDist));
 
-  // SPA fallback for /admin and any client-side route (works on Express 4 & 5)
   app.use((req, res, next) => {
     if (
       req.method !== 'GET' ||
@@ -83,7 +84,7 @@ db.initDB()
   .then(() => {
     server.listen(PORT, () => {
       console.log('==========================================================');
-      console.log(`  CipherWire Pro Server Running -> http://localhost:${PORT}`);
+      console.log(`  Xongjog Server Running -> http://localhost:${PORT}`);
       console.log('==========================================================');
     });
   })
