@@ -97,7 +97,7 @@ function attachSocketHub(io, app) {
         const room = liveRooms.get(roomId);
         if (room && room.isPrivate) continue;
       }
-      if (confId.startsWith('group-audio:')) continue;
+      if (confId.startsWith('group-audio:') || confId.startsWith('group-video:')) continue;
 
       const peers = Array.from(entry.peers.values());
       if (peers.length === 0) continue;
@@ -120,12 +120,16 @@ function attachSocketHub(io, app) {
   async function broadcastGroupVoiceState(groupId) {
     const gid = Number(groupId);
     if (!gid) return;
-    const entry = confRooms.get(`group-audio:${gid}`);
+    const audioEntry = confRooms.get(`group-audio:${gid}`);
+    const videoEntry = confRooms.get(`group-video:${gid}`);
+    const entry = videoEntry || audioEntry;
+    const callType = videoEntry ? 'video' : 'audio';
     const peers = entry ? Array.from(entry.peers.values()) : [];
     const members = await db.getGroupMemberUsernames(gid);
     members.forEach((uname) => {
       io.to(`user:${String(uname).toLowerCase()}`).emit('group:voice_state', {
         groupId: gid,
+        callType,
         count: peers.length,
         participants: peers.map((p) => ({
           username: p.username,
@@ -154,8 +158,9 @@ function attachSocketHub(io, app) {
     if (confId.startsWith('room:')) {
       broadcastRoomList();
     }
-    if (confId.startsWith('group-audio:')) {
-      broadcastGroupVoiceState(confId.slice('group-audio:'.length));
+    if (confId.startsWith('group-audio:') || confId.startsWith('group-video:')) {
+      const gid = confId.replace(/^group-(audio|video):/, '');
+      broadcastGroupVoiceState(gid);
     }
     broadcastActiveConferences();
   }
@@ -741,10 +746,14 @@ function attachSocketHub(io, app) {
     socket.on('group:voice_query', ({ groupId }) => {
       const gid = Number(groupId);
       if (!gid) return;
-      const entry = confRooms.get(`group-audio:${gid}`);
+      const audioEntry = confRooms.get(`group-audio:${gid}`);
+      const videoEntry = confRooms.get(`group-video:${gid}`);
+      const entry = videoEntry || audioEntry;
+      const callType = videoEntry ? 'video' : 'audio';
       const peers = entry ? Array.from(entry.peers.values()) : [];
       socket.emit('group:voice_state', {
         groupId: gid,
+        callType,
         count: peers.length,
         participants: peers.map((p) => ({
           username: p.username,
@@ -757,7 +766,10 @@ function attachSocketHub(io, app) {
       const cleanId = String(confId || '').trim().toLowerCase();
       if (!cleanId) return;
 
-      const isUnlimited = Boolean(unlimited) || cleanId.startsWith('group-audio:');
+      const isUnlimited =
+        Boolean(unlimited) ||
+        cleanId.startsWith('group-audio:') ||
+        cleanId.startsWith('group-video:');
 
       if (socket.data.confId && socket.data.confId !== cleanId) {
         leaveConference(socket);
@@ -801,8 +813,9 @@ function attachSocketHub(io, app) {
       if (cleanId.startsWith('room:')) {
         broadcastRoomList();
       }
-      if (cleanId.startsWith('group-audio:')) {
-        broadcastGroupVoiceState(cleanId.slice('group-audio:'.length));
+      if (cleanId.startsWith('group-audio:') || cleanId.startsWith('group-video:')) {
+        const gid = cleanId.replace(/^group-(audio|video):/, '');
+        broadcastGroupVoiceState(gid);
       }
       broadcastActiveConferences();
     });

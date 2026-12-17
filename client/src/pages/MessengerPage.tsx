@@ -494,6 +494,34 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
 
   const [viewOnceSession, setViewOnceSession] = useState<ActiveViewOnceSession | null>(null);
 
+  const [mediaPreview, setMediaPreview] = useState<{
+    url: string;
+    fileName: string;
+    mimeType: 'image' | 'video' | 'pdf' | 'other';
+  } | null>(null);
+
+  const openMediaPreview = (url?: string | null, fileName?: string | null) => {
+  if (!url) return;
+  const mimeType = url.startsWith('data:image/')
+    ? 'image'
+    : url.startsWith('data:video/')
+    ? 'video'
+    : url.startsWith('data:application/pdf') ||
+      (fileName || '').toLowerCase().endsWith('.pdf')
+    ? 'pdf'
+    : 'other';
+
+  let previewUrl = url;
+  if (mimeType === 'pdf' && url.startsWith('data:')) {
+    const [header, b64] = url.split(',');
+    const mime = header.match(/data:(.*?);/)?.[1] || 'application/pdf';
+    const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    previewUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
+  }
+
+  setMediaPreview({ url: previewUrl, fileName: fileName || 'attachment', mimeType });
+};
+
   const [reportModal, setReportModal] = useState<ReportModalState | null>(null);
   const [reportCategory, setReportCategory] = useState<string>('spam');
   const [reportDetails, setReportDetails] = useState<string>('');
@@ -897,6 +925,11 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     activeConference: null as ActiveConferenceState | null,
     confMinimized: false,
     viewOnceSession: null as ActiveViewOnceSession | null,
+    mediaPreview: null as {
+      url: string;
+      fileName: string;
+      mimeType: 'image' | 'video' | 'pdf' | 'other';
+    } | null,
     forwardMsg: null as DecryptedMessage | null,
     reportModal: null as ReportModalState | null,
     showGroupModal: false,
@@ -917,6 +950,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       activeConference,
       confMinimized,
       viewOnceSession,
+      mediaPreview,
       forwardMsg,
       reportModal,
       showGroupModal,
@@ -935,6 +969,7 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
     activeConference,
     confMinimized,
     viewOnceSession,
+    mediaPreview,
     forwardMsg,
     reportModal,
     showGroupModal,
@@ -953,6 +988,12 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
 
     const onPopState = () => {
       const s = navStateRef.current;
+
+      if (s.mediaPreview) {
+        setMediaPreview(null);
+        window.history.pushState({ xongjogGuard: true }, '');
+        return;
+      }
 
       if (s.viewOnceSession) {
         destroyViewOnceMessage(s.viewOnceSession.msg);
@@ -1292,6 +1333,11 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
       items: val.items
     }));
   }, [groupMediaItems]);
+
+  const starredItems = useMemo(
+    () => messages.filter((m) => starredPacketIds.includes(m.packetId)),
+    [messages, starredPacketIds]
+  );
 
   const getGroupAesKey = useCallback(
     async (group: GroupInfo): Promise<CryptoKey | null> => {
@@ -5174,9 +5220,9 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                           </button>
                         )}
 
-                        <div className="relative max-w-[82%] md:max-w-[62%]">
-                          <div
-                            className={`rounded-2xl px-4 py-2.5 text-sm shadow-[0_1px_4px_rgba(27,27,27,0.05)] select-text ${
+                        <div className="relative max-w-[82%] md:max-w-[62%] min-w-0">
+                        <div
+                           className={`rounded-2xl px-4 py-2.5 text-sm shadow-[0_1px_4px_rgba(27,27,27,0.05)] select-text overflow-hidden ${
                               isAlert
                                 ? 'bg-red-50 border border-red-300 text-red-800'
                                 : isMine
@@ -5261,7 +5307,12 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                                   <img
                                     src={msg.fileDataUrl}
                                     alt={msg.fileName || 'Encrypted image'}
-                                    className="max-h-72 rounded-xl object-cover"
+                                    onClick={(e) => {
+                                      if (selectionMode) return;
+                                      e.stopPropagation();
+                                      openMediaPreview(msg.fileDataUrl, msg.fileName);
+                                    }}
+                                    className="max-h-72 rounded-xl object-cover cursor-pointer"
                                   />
                                   <button
                                     type="button"
@@ -5283,23 +5334,32 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                               msg.kind === 'file' &&
                               msg.fileDataUrl?.startsWith('data:video/') ? (
                               <div className="space-y-1.5">
-                                <video
-                                  src={msg.fileDataUrl}
-                                  controls
-                                  className="max-h-72 rounded-xl bg-black"
-                                />
+                                <div
+                                  onClick={(e) => {
+                                    if (selectionMode) return;
+                                    e.stopPropagation();
+                                    openMediaPreview(msg.fileDataUrl, msg.fileName);
+                                  }}
+                                  className="cursor-pointer rounded-xl overflow-hidden bg-black"
+                                >
+                                  <video
+                                    src={msg.fileDataUrl}
+                                    className="max-h-72 w-full object-contain pointer-events-none"
+                                  />
+                                </div>
                                 <div className="flex items-center justify-between gap-2 text-xs">
                                   <span className="truncate opacity-80">
                                     {msg.fileName || 'Video'}
                                   </span>
                                   <button
                                     type="button"
-                                    onClick={() =>
-                                      triggerFileDownload(msg.fileDataUrl!, msg.fileName)
-                                    }
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      openMediaPreview(msg.fileDataUrl, msg.fileName);
+                                    }}
                                     className="inline-flex items-center gap-1 underline font-medium cursor-pointer shrink-0"
                                   >
-                                    <Download className="w-3.5 h-3.5" /> Save
+                                    Preview
                                   </button>
                                 </div>
                               </div>
@@ -5328,16 +5388,20 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                                 </div>
                               </div>
                             ) : msg.kind === 'file' && msg.fileDataUrl ? (
-                              <a
-                                href={msg.fileDataUrl}
-                                download={msg.fileName || 'encrypted-file'}
-                                className={`flex items-center gap-2 py-0.5 underline font-medium ${
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  if (selectionMode) return;
+                                  e.stopPropagation();
+                                  openMediaPreview(msg.fileDataUrl, msg.fileName);
+                                }}
+                                className={`flex items-start gap-2 py-0.5 underline font-medium cursor-pointer text-left w-full max-w-full min-w-0 overflow-hidden ${
                                   isMine ? 'text-emerald-100' : 'text-[#5B5CE6]'
                                 }`}
                               >
-                                <Download className="w-4 h-4 shrink-0" />
-                                <span>{msg.fileName || 'Download attachment'}</span>
-                              </a>
+                                <FileText className="w-4 h-4 shrink-0 mt-0.5" />
+                                <span className="min-w-0 flex-1 break-all whitespace-normal">{msg.fileName || 'View attachment'}</span>
+                              </button>
                             ) : envelope.body.startsWith('CW_RICH::') ? (
                               (() => {
                                 try {
@@ -5727,7 +5791,6 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                     {peerFingerprint || 'Verifying key...'}
                   </div>
 
-                  
                   {/* SHARED MEDIA & DOCS (Month by Month) */}
                   <div className={`pt-3 border-t space-y-2.5 ${borderClass}`}>
                     <div
@@ -5754,39 +5817,72 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                                 const isImg = item.fileDataUrl?.startsWith('data:image/');
                                 const isVid = item.fileDataUrl?.startsWith('data:video/');
                                 return isImg ? (
-                                  <a
+                                  <button
                                     key={item.packetId || item.id}
-                                    href={item.fileDataUrl}
-                                    download={item.fileName || 'image'}
-                                    className={`block rounded-xl overflow-hidden border hover:border-[#0B996E] ${subSurface}`}
+                                    type="button"
+                                    onClick={() => openMediaPreview(item.fileDataUrl, item.fileName)}
+                                    className={`block w-full rounded-xl overflow-hidden border hover:border-[#0B996E] cursor-pointer ${subSurface}`}
                                   >
                                     <img
                                       src={item.fileDataUrl}
                                       alt={item.fileName || 'media'}
-                                      className="w-full h-20 object-cover"
+                                      className="w-full h-24 object-cover"
                                     />
-                                  </a>
+                                  </button>
                                 ) : isVid ? (
-                                  <video
+                                  <div
                                     key={item.packetId || item.id}
-                                    src={item.fileDataUrl}
-                                    controls
-                                    className="col-span-2 w-full max-h-36 rounded-xl bg-black border border-transparent hover:border-[#0B996E]"
-                                  />
-                                ) : (
-                                  <a
-                                    key={item.packetId || item.id}
-                                    href={item.fileDataUrl}
-                                    download={item.fileName || 'file'}
-                                    className={`col-span-2 p-2 rounded-xl border hover:border-[#0B996E] flex items-center gap-2 text-[11px] text-[#5B5CE6] ${subSurface}`}
+                                    onClick={() => openMediaPreview(item.fileDataUrl, item.fileName)}
+                                    className="col-span-2 relative rounded-xl overflow-hidden bg-black border border-transparent hover:border-[#0B996E] cursor-pointer"
                                   >
-                                    <FileText className="w-3.5 h-3.5 shrink-0" />
-                                    <span className="truncate">
-                                      {item.fileName || 'Attachment'}
-                                    </span>
-                                  </a>
+                                    <video
+                                      src={item.fileDataUrl}
+                                      className="w-full max-h-40 object-contain pointer-events-none"
+                                    />
+                                  </div>
+                                ) : (
+                                  <button
+                                    key={item.packetId || item.id}
+                                    type="button"
+                                    onClick={() => openMediaPreview(item.fileDataUrl, item.fileName)}
+                                    className={`col-span-2 w-full text-left p-2.5 rounded-xl border hover:border-[#0B996E] flex items-center gap-2 text-xs text-[#5B5CE6] cursor-pointer ${subSurface}`}
+                                  >
+                                    <FileText className="w-4 h-4 shrink-0" />
+                                    <span className="truncate">{item.fileName || 'Attachment'}</span>
+                                  </button>
                                 );
                               })}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* STARRED MESSAGES */}
+                  <div className={`pt-3 border-t space-y-2 ${borderClass}`}>
+                    <div
+                      className={`text-[11px] uppercase tracking-wider font-semibold flex items-center gap-1.5 ${textMuted}`}
+                    >
+                      <Star className="w-3.5 h-3.5 text-amber-400" />
+                      Starred Messages ({starredItems.length})
+                    </div>
+                    {starredItems.length === 0 ? (
+                      <p className={`text-[11px] py-2 text-center ${textMuted}`}>
+                        No starred messages in this chat yet.
+                      </p>
+                    ) : (
+                      <div className="space-y-1.5 max-h-48 overflow-y-auto pr-0.5">
+                        {starredItems.map((m) => (
+                          <div
+                            key={m.packetId || m.id}
+                            className={`p-2 rounded-xl border text-xs ${subSurface}`}
+                          >
+                            <div className={`text-[10px] font-mono ${textMuted}`}>
+                              @{m.sender}
+                            </div>
+                            <div className="truncate mt-0.5">
+                              {formatMessagePreview(m)}
                             </div>
                           </div>
                         ))}
@@ -6213,70 +6309,72 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
                   )}
 
                   {groupInfoTab === 'media' && (
-  <div className="space-y-3">
-    <div
-      className={`text-[11px] uppercase tracking-wider font-semibold ${textMuted}`}
-    >
-      Encrypted Media &amp; Docs
-    </div>
-    {mediaByMonth.length === 0 ? (
-      <p className={`text-xs py-6 text-center ${textMuted}`}>
-        No encrypted photos or files shared in this group yet.
-      </p>
-    ) : (
-      <div className="space-y-3 max-h-96 overflow-y-auto pr-0.5">
-        {mediaByMonth.map((bucket) => (
-          <div key={bucket.key} className="space-y-1.5">
-            <div
-              className={`text-[10px] font-semibold uppercase tracking-wider ${textMuted}`}
-            >
-              {bucket.label} ({bucket.items.length})
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              {bucket.items.map((item) => {
-                const isImg = item.fileDataUrl?.startsWith('data:image/');
-                const isVid = item.fileDataUrl?.startsWith('data:video/');
-                return isImg ? (
-                  <a
-                    key={item.packetId || item.id}
-                    href={item.fileDataUrl}
-                    download={item.fileName || 'image'}
-                    className={`block rounded-xl overflow-hidden border hover:border-[#0B996E] ${subSurface}`}
-                  >
-                    <img
-                      src={item.fileDataUrl}
-                      alt={item.fileName || 'media'}
-                      className="w-full h-24 object-cover"
-                    />
-                  </a>
-                ) : isVid ? (
-                  <video
-                    key={item.packetId || item.id}
-                    src={item.fileDataUrl}
-                    controls
-                    className="col-span-2 w-full max-h-40 rounded-xl bg-black border border-transparent hover:border-[#0B996E]"
-                  />
-                ) : (
-                  <a
-                    key={item.packetId || item.id}
-                    href={item.fileDataUrl}
-                    download={item.fileName || 'file'}
-                    className={`col-span-2 p-2.5 rounded-xl border hover:border-[#0B996E] flex items-center gap-2 text-xs text-[#5B5CE6] ${subSurface}`}
-                  >
-                    <FileText className="w-4 h-4 shrink-0" />
-                    <span className="truncate">
-                      {item.fileName || 'Attachment'}
-                    </span>
-                  </a>
-                );
-              })}
-            </div>
-          </div>
-        ))}
-      </div>
-    )}
-  </div>
-)}
+                    <div className="p-4 space-y-3">
+                      <div
+                        className={`text-[11px] uppercase tracking-wider font-semibold ${textMuted}`}
+                      >
+                        Encrypted Media &amp; Docs
+                      </div>
+                      {mediaByMonth.length === 0 ? (
+                        <p className={`text-xs py-6 text-center ${textMuted}`}>
+                          No encrypted photos or files shared in this group yet.
+                        </p>
+                      ) : (
+                        <div className="space-y-3 max-h-96 overflow-y-auto pr-0.5">
+                          {mediaByMonth.map((bucket) => (
+                            <div key={bucket.key} className="space-y-1.5">
+                              <div
+                                className={`text-[10px] font-semibold uppercase tracking-wider ${textMuted}`}
+                              >
+                                {bucket.label} ({bucket.items.length})
+                              </div>
+                              <div className="grid grid-cols-2 gap-2">
+                                {bucket.items.map((item) => {
+                                  const isImg = item.fileDataUrl?.startsWith('data:image/');
+                                  const isVid = item.fileDataUrl?.startsWith('data:video/');
+                                  return isImg ? (
+                                    <button
+                                      key={item.packetId || item.id}
+                                      type="button"
+                                      onClick={() => openMediaPreview(item.fileDataUrl, item.fileName)}
+                                      className={`block w-full rounded-xl overflow-hidden border hover:border-[#0B996E] cursor-pointer ${subSurface}`}
+                                    >
+                                      <img
+                                        src={item.fileDataUrl}
+                                        alt={item.fileName || 'media'}
+                                        className="w-full h-24 object-cover"
+                                      />
+                                    </button>
+                                  ) : isVid ? (
+                                    <div
+                                      key={item.packetId || item.id}
+                                      onClick={() => openMediaPreview(item.fileDataUrl, item.fileName)}
+                                      className="col-span-2 relative rounded-xl overflow-hidden bg-black border border-transparent hover:border-[#0B996E] cursor-pointer"
+                                    >
+                                      <video
+                                        src={item.fileDataUrl}
+                                        className="w-full max-h-40 object-contain pointer-events-none"
+                                      />
+                                    </div>
+                                  ) : (
+                                    <button
+                                      key={item.packetId || item.id}
+                                      type="button"
+                                      onClick={() => openMediaPreview(item.fileDataUrl, item.fileName)}
+                                      className={`col-span-2 w-full text-left p-2.5 rounded-xl border hover:border-[#0B996E] flex items-center gap-2 text-xs text-[#5B5CE6] cursor-pointer ${subSurface}`}
+                                    >
+                                      <FileText className="w-4 h-4 shrink-0" />
+                                      <span className="truncate">{item.fileName || 'Attachment'}</span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {groupInfoTab === 'settings' && (
                     <>
@@ -7646,6 +7744,96 @@ export default function MessengerPage({ session, onLogout }: MessengerPageProps)
             >
               Leave
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* IN-APP MEDIA LIGHTBOX PREVIEW MODAL */}
+      {mediaPreview && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setMediaPreview(null)}
+          className="fixed inset-0 z-50 bg-black/90 backdrop-blur-sm flex flex-col"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="px-4 py-3 bg-[#0f1626]/95 border-b border-slate-800 flex items-center justify-between gap-3 text-white"
+          >
+            <span className="text-sm font-medium truncate">{mediaPreview.fileName}</span>
+            <div className="flex items-center gap-2 shrink-0">
+              <a
+                href={mediaPreview.url}
+                download={mediaPreview.fileName}
+                className="px-3 py-1.5 rounded-full bg-[#0B996E] hover:bg-[#0EA97A] text-white text-xs font-semibold flex items-center gap-1.5"
+              >
+                <Download className="w-3.5 h-3.5" /> Save
+              </a>
+              <button
+                type="button"
+                onClick={() => setMediaPreview(null)}
+                aria-label="Close preview"
+                className="p-1.5 rounded-full bg-slate-800 hover:bg-slate-700 text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="flex-1 flex items-center justify-center p-4 overflow-auto"
+          >
+            {mediaPreview.mimeType === 'image' && (
+              <img
+                src={mediaPreview.url}
+                alt={mediaPreview.fileName}
+                className="max-w-full max-h-full object-contain rounded-lg"
+              />
+            )}
+
+            {mediaPreview.mimeType === 'video' && (
+              <video
+                src={mediaPreview.url}
+                controls
+                autoPlay
+                className="max-w-full max-h-full rounded-lg bg-black"
+              />
+            )}
+
+            {mediaPreview.mimeType === 'pdf' && (
+              <div className="w-full h-full max-w-5xl flex flex-col gap-3">
+                <div className="flex sm:hidden justify-center">
+                  <a
+                    href={mediaPreview.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-4 py-2 rounded-full bg-[#0B996E] hover:bg-[#0EA97A] text-white text-xs font-semibold"
+                  >
+                    Open PDF in Viewer
+                  </a>
+                </div>
+                <iframe
+                  src={mediaPreview.url}
+                  title={mediaPreview.fileName}
+                  className="w-full flex-1 rounded-lg bg-white"
+                />
+              </div>
+            )}
+
+            {mediaPreview.mimeType === 'other' && (
+              <div className="text-center text-slate-300 space-y-3 p-6 rounded-2xl bg-[#0f1626] border border-slate-700">
+                <FileText className="w-10 h-10 mx-auto text-[#0B996E]" />
+                <p className="text-sm font-medium">Preview unavailable for this file type.</p>
+                <a
+                  href={mediaPreview.url}
+                  download={mediaPreview.fileName}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#0B996E] hover:bg-[#0EA97A] text-white text-xs font-semibold"
+                >
+                  <Download className="w-3.5 h-3.5" /> Download {mediaPreview.fileName}
+                </a>
+              </div>
+            )}
           </div>
         </div>
       )}
