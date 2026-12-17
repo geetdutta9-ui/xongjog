@@ -207,7 +207,6 @@ export default function CallModal({
     }
   }, []);
 
-  // Active call duration timer once connected (voice & video)
   useEffect(() => {
     if (callState !== 'connected') {
       setElapsedSec(0);
@@ -352,7 +351,7 @@ export default function CallModal({
             autoGainControl: true
           },
           video: isVideoMode
-            ? { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' }
+            ? { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' }
             : false
         });
 
@@ -623,7 +622,7 @@ export default function CallModal({
                 ref={remoteVideoRef}
                 autoPlay
                 playsInline
-                className={`w-full h-full object-cover ${hasRemoteVideo ? 'block' : 'hidden'}`}
+                className={`w-full h-full object-contain ${hasRemoteVideo ? 'block' : 'hidden'}`}
               />
               {!hasRemoteVideo && (
                 <div className="w-14 h-14 rounded-full bg-emerald-600 flex items-center justify-center text-xl font-bold">
@@ -635,7 +634,7 @@ export default function CallModal({
                 autoPlay
                 muted
                 playsInline
-                className="absolute bottom-1.5 right-1.5 w-14 aspect-video rounded-md object-cover border border-slate-600 scale-x-[-1]"
+                className="absolute bottom-1.5 right-1.5 w-16 h-12 rounded-md object-contain bg-black border border-slate-600 scale-x-[-1]"
               />
             </>
           ) : (
@@ -643,7 +642,7 @@ export default function CallModal({
               <div className="w-12 h-12 rounded-full bg-emerald-600 flex items-center justify-center text-lg font-bold mb-1">
                 {peerInitial}
               </div>
-              <span className="text-[11px] font-mono text-emerald-300 font-medium">
+              <span className="text-[11px] font-mono text-emerald-300 font-medium whitespace-nowrap">
                 {statusLabel}
               </span>
             </div>
@@ -714,21 +713,21 @@ export default function CallModal({
             <h2 className="font-bold text-sm sm:text-base leading-tight truncate">
               {peer.displayName || peer.username}
             </h2>
-            <div className="flex items-center gap-2 text-[11px] font-mono text-slate-400">
-              <span className="inline-flex items-center gap-1 text-emerald-400">
-                <ShieldCheck className="w-3.5 h-3.5" /> DTLS-SRTP
+            <div className="flex items-center gap-1.5 text-[11px] font-mono text-slate-400 whitespace-nowrap">
+              <span className="inline-flex items-center gap-1 text-emerald-400 shrink-0">
+                <ShieldCheck className="w-3.5 h-3.5 shrink-0" /> DTLS-SRTP
               </span>
-              <span>•</span>
-              <span>{isVideoMode ? 'Video' : 'Voice'}</span>
-              <span>•</span>
+              <span className="shrink-0">•</span>
+              <span className="shrink-0">{isVideoMode ? 'Video' : 'Voice'}</span>
+              <span className="shrink-0">•</span>
               <span
-                className={
+                className={`shrink-0 ${
                   callState === 'connected'
                     ? 'text-emerald-300 font-semibold'
                     : peerOffline
                     ? 'text-amber-400 font-semibold'
                     : 'capitalize'
-                }
+                }`}
               >
                 {statusLabel}
               </span>
@@ -751,7 +750,7 @@ export default function CallModal({
 
       <div className="relative flex-1 bg-black flex items-center justify-center overflow-hidden">
         {peerOffline && callState !== 'connected' && (
-          <div className="absolute top-4 left-1/2 -translate-x-1/2 z-20 px-4 py-2 rounded-full bg-amber-950 border border-amber-500/60 text-amber-200 text-xs font-semibold shadow-lg">
+          <div className="absolute top-4 left-1/2 -translate-x-1/2 z-20 px-4 py-1.5 rounded-full bg-amber-950 border border-amber-500/60 text-amber-200 text-xs font-semibold whitespace-nowrap shadow-lg">
             User is offline
           </div>
         )}
@@ -792,7 +791,9 @@ export default function CallModal({
               ref={remoteVideoRef}
               autoPlay
               playsInline
-              className={`w-full h-full object-cover ${hasRemoteVideo ? 'block' : 'hidden'}`}
+              className={`w-full h-full object-contain bg-black ${
+                hasRemoteVideo ? 'block' : 'hidden'
+              }`}
             />
             {!hasRemoteVideo && (
               <div className="flex flex-col items-center justify-center text-center p-6">
@@ -806,13 +807,13 @@ export default function CallModal({
               </div>
             )}
 
-            <div className="absolute top-4 right-4 w-28 sm:w-52 aspect-[3/4] sm:aspect-video rounded-xl overflow-hidden border border-slate-700 bg-[#0f1626] shadow-2xl">
+            <div className="absolute top-4 right-4 w-32 sm:w-48 aspect-video rounded-xl overflow-hidden border border-slate-700 bg-[#0f1626] shadow-2xl">
               <video
                 ref={localVideoRef}
                 autoPlay
                 muted
                 playsInline
-                className="w-full h-full object-cover scale-x-[-1]"
+                className="w-full h-full object-contain bg-black scale-x-[-1]"
               />
             </div>
           </>
@@ -838,9 +839,11 @@ export default function CallModal({
         )}
 
         {activeSubtitle && (
-          <div className="absolute bottom-4 left-1/2 -translate-x-1/2 max-w-xl px-4 py-2 rounded-full bg-black/80 border border-slate-700 text-sm text-white backdrop-blur shadow-xl">
-            <span className="font-semibold text-emerald-400 mr-1.5">{activeSubtitle.sender}:</span>
-            <span>{activeSubtitle.text}</span>
+          <div className="absolute bottom-3 left-3 right-3 sm:left-1/2 sm:right-auto sm:-translate-x-1/2 sm:max-w-2xl px-4 py-2 rounded-2xl bg-black/85 border border-slate-700 text-xs sm:text-sm text-white backdrop-blur shadow-xl flex items-center gap-1.5">
+            <span className="font-semibold text-emerald-400 shrink-0">
+              {activeSubtitle.sender}:
+            </span>
+            <span className="truncate sm:whitespace-normal">{activeSubtitle.text}</span>
           </div>
         )}
       </div>
